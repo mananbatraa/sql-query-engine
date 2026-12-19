@@ -1,0 +1,319 @@
+# sql-query-engine
+
+A small relational database written from scratch in Go, with no dependencies
+outside the standard library. It parses SQL, plans queries with a cost-based
+optimizer, runs them with Volcano-style iterators, and stores data in
+page-based B+trees behind a buffer pool, a write-ahead log with crash recovery,
+and serializable transactions.
+
+```
+$ go run ./cmd/sqe shop.db
+sqe> CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total INTEGER);
+sqe> CREATE INDEX orders_customer ON orders (customer_id);
+sqe> EXPLAIN SELECT o.id FROM customers c JOIN orders o ON o.customer_id = c.id WHERE c.id = 42;
+Project o.id  (rows=10 cost=6.27)
+└─ IndexJoin inner orders AS o using orders_customer (key = c.id)  (rows=10 cost=6.22)
+   └─ IndexScan customers AS c using rowid (id = 42)  (rows=1 cost=0.52)
+```
+
+## What it does
+
+| Area | Implemented |
+| --- | --- |
+| SQL | `CREATE/DROP TABLE`, `CREATE [UNIQUE]/DROP INDEX`, `INSERT ... VALUES` and `INSERT ... SELECT`, `SELECT` with `WHERE`, inner/left/cross joins, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` (by expression, alias or position), `LIMIT`/`OFFSET`, `UPDATE`, `DELETE`, `BEGIN`/`COMMIT`/`ROLLBACK`, `EXPLAIN [ANALYZE]`, `ANALYZE` |
+| Types | `INTEGER`, `REAL`, `TEXT`, `BOOLEAN`, `NULL` with three-valued logic |
+| Expressions | arithmetic with overflow checks, comparisons, `AND/OR/NOT`, `IS [NOT] NULL`, `[NOT] IN`, `[NOT] BETWEEN`, `[NOT] LIKE`, `CASE`, `CAST`, `\|\|`, scalar functions (`ABS`, `LOWER`, `UPPER`, `LENGTH`, `SUBSTR`, `TRIM`, `REPLACE`, `ROUND`, `COALESCE`, `IFNULL`, `NULLIF`, `TYPEOF`), aggregates `COUNT/SUM/AVG/MIN/MAX` with `DISTINCT` |
+| Constraints | `PRIMARY KEY` (single or composite), `UNIQUE`, `NOT NULL`, `DEFAULT` |
+| Planner | predicate pushdown, rowid point/range lookups, secondary index scans (equality prefix + range), cost-based join ordering (dynamic programming up to 10 tables, greedy beyond), hash join / index nested-loop join / nested-loop join selection, statistics from `ANALYZE` |
+| Executor | Volcano `Open/Next/Close` iterators: sequential scan, index scan, filter, project, three join operators, hash aggregate, sort, distinct, limit |
+| Storage | 4 KiB slotless pages, B+trees with linked leaves, LRU buffer pool with pin counts |
+| Durability | redo-only WAL of page images with CRC32C framing, fsync on commit, crash recovery that replays committed transactions and ignores torn tails, checkpoints |
+| Transactions | strict two-phase locking on tables (serializable), deadlock detection on the wait-for graph, FIFO lock queues, statement-level atomicity inside transactions |
+| Tools | `sqe` REPL, sqllogictest-style test files, fuzz tests, Go benchmarks |
+
+## Architecture
+
+```mermaid
+flowchart TD
+    CLI["cmd/sqe<br/>REPL and script runner"] --> Engine
+    subgraph Engine["internal/engine"]
+        Session["Session<br/>autocommit or BEGIN...COMMIT"]
+        DDL["DDL: tables, indexes, ANALYZE"]
+        DML["DML: INSERT / UPDATE / DELETE<br/>constraints, index maintenance"]
+    end
+    Session --> Parser["internal/sql<br/>lexer + recursive-descent parser"]
+    Session --> Planner
+    Session --> Locks["internal/lock<br/>table S/X locks, strict 2PL,<br/>deadlock detection"]
+    subgraph Planner["internal/plan"]
+        Bind["binder<br/>names to column ids"] --> Rewrite["logical rewrite<br/>conjunct splitting, pushdown,<br/>aggregate extraction"]
+        Rewrite --> Physical["physical planning<br/>access paths, join order (DP),<br/>join algorithms, cost model"]
+    end
+    Planner --> Exec["internal/exec<br/>Volcano iterators"]
+    Planner --> Catalog["internal/catalog<br/>schema + statistics<br/>(system B+tree, page 1)"]
+    Exec --> BTree["internal/btree<br/>B+tree over pages"]
+    DML --> BTree
+    Catalog --> BTree
+    BTree --> Store
+    subgraph Store["internal/storage"]
+        Pool["buffer pool<br/>LRU, pins, no-steal"] --> DataFile[("data file")]
+        Tx["page transactions<br/>before-images, savepoints"] --> Pool
+        WAL["write-ahead log<br/>page images + commit records"] --> WalFile[("db-wal")]
+        Tx --> WAL
+    end
+```
+
+A statement goes through these steps:
+
+1. **Parse** (`internal/sql`): a hand-written lexer and recursive-descent parser
+   produce an AST. Every AST node renders back to canonical SQL; a fuzz test
+   checks that rendering is a fixed point of parsing.
+2. **Lock** (`internal/engine`): the session takes the catalog lock (shared for
+   queries and DML, exclusive for DDL) and table locks (shared for reads,
+   exclusive for writes) in name order.
+3. **Bind and rewrite** (`internal/plan`): names resolve to globally unique
+   column ids, so join reordering cannot confuse columns. `WHERE` and `ON`
+   clauses split into conjuncts; each conjunct is attached to the lowest point
+   in the plan where all its columns exist. Aggregates are pulled out of the
+   select list, `HAVING` and `ORDER BY`, and group expressions are matched
+   structurally.
+4. **Physical planning**: for each base table the planner compares a
+   sequential scan, a rowid lookup or range, and every usable secondary index.
+   Joins are ordered by dynamic programming over subsets (left-deep, avoiding
+   cross products when a join predicate exists), and each join step picks the
+   cheapest of hash join, index nested-loop join and nested-loop join.
+5. **Execute** (`internal/exec`): the physical plan is compiled into iterators;
+   expressions are compiled into closures with column positions resolved once.
+6. **Commit**: page after-images and a commit record are appended to the WAL
+   and fsynced; locks are released.
+
+## Storage design
+
+**Pages and B+trees.** The data file is an array of 4 KiB pages. Page 0 holds
+the format magic; page 1 is the root of the system catalog tree. Each table is
+a B+tree keyed by an 8-byte rowid whose values are encoded rows; each secondary
+index is a B+tree whose keys are the order-preserving encoding of the indexed
+values followed by the rowid (so non-unique indexes need no duplicate
+handling). A table with a single `INTEGER PRIMARY KEY` uses that column as the
+rowid, so the table is clustered on it.
+
+* Keys encode `NULL < BOOLEAN < numbers < TEXT`; integers and reals share one
+  numeric encoding (a sortable float64 plus an int64 tie-breaker), so `3` and
+  `3.0` are the same key and a `REAL` constant can probe an `INTEGER` index.
+  Text escapes `0x00` so encodings are prefix-free, which lets an index range
+  `col <= v` stop at `encode(v) || 0xFF`. A randomized test checks that
+  `bytes.Compare` on encodings always agrees with value comparison.
+* The root page id never changes: a root split moves both halves to new pages
+  and rewrites the root as an internal node. Catalog entries never need
+  updating after splits.
+* Deletes remove entries without merging nodes; empty leaves stay linked and
+  cursors skip them (PostgreSQL's nbtree makes the same trade-off).
+* Point lookups and the descent of inserts search pages in place without
+  decoding; only the leaf being modified is decoded.
+
+**Buffer pool.** An LRU list of unpinned frames over a frame map. A page that
+holds uncommitted changes is never evicted (no-steal). If every frame is
+pinned or dirty-uncommitted, the pool grows temporarily and shrinks back once
+frames become evictable, rather than failing the transaction.
+
+**WAL and recovery.** The log is redo-only and physical. On commit, a
+transaction appends a full image of every page it changed, then a commit
+record, then fsyncs; each record carries a length and a CRC32C. Because
+uncommitted pages never reach the data file, no undo log is needed. Recovery
+scans the log, applies the pages of every transaction whose commit record is
+intact, stops at the first torn or corrupt record, fsyncs the data file and
+truncates the log. Checkpoints (automatic once the WAL passes 8 MiB, on
+`Close`, or `.checkpoint` in the shell) write dirty pages and truncate the
+log; a page that has uncommitted changes is written as its last committed
+version, so checkpoints never wait for open transactions.
+
+Full-page images make the log larger than a logical log would be, in exchange
+for recovery that is simple to reason about: replay is idempotent, and torn
+data-file writes are repaired by the next replay.
+
+## Transactions and isolation: strict 2PL
+
+Transactions use **strict two-phase locking at table granularity**, which
+gives serializable execution:
+
+* every statement takes the catalog lock in shared mode (DDL takes it
+  exclusively, so schema changes are isolated and transactional too);
+* reads take shared table locks, writes take exclusive table locks, and
+  `SELECT` followed by `UPDATE` upgrades shared to exclusive;
+* all locks are held until `COMMIT` or `ROLLBACK`, so no transaction can see
+  another's uncommitted data and there are no phantoms (the lock covers the
+  whole table);
+* waits are queued FIFO per table, except that a holder upgrading its own lock
+  skips the queue. Without the queue, a stream of readers can starve a
+  writer forever; a test with 8 workers doing read-then-update transfers
+  went from 26 s to 0.5 s once barging was removed;
+* deadlocks are detected when a wait would close a cycle in the wait-for
+  graph; the transaction that closes the cycle is rolled back and gets
+  `ErrDeadlock`, and the application retries. Lock waits also time out
+  (10 s by default).
+
+Inside an explicit transaction, a failing statement is undone on its own
+through a page-level savepoint (pages are restored to their content at the
+start of the statement) and the transaction stays usable, as in SQLite or
+MySQL. An autocommit statement that fails rolls back its implicit
+transaction.
+
+**Why 2PL rather than MVCC?** MVCC lets readers proceed without blocking
+writers, which is the better choice for mixed workloads, but it needs
+versioned tuples, visibility rules, and garbage collection of old versions,
+and it is not serializable without extra machinery (SSI). Table-level 2PL is
+serializable by construction, fits the page-image WAL (one writer per table
+means page ownership never conflicts), and its costs are easy to see: readers
+and writers of the same table wait for each other. Row-level locks with
+next-key locking, or MVCC, would be the next step.
+
+## Query planning and the cost model
+
+Costs are in units of one sequential page read. The buffer pool usually holds
+the upper levels of every tree, so index probes are cheaper than cold random
+reads.
+
+| Operation | Cost |
+| --- | --- |
+| sequential scan | pages + rows × 0.01 + rows × predicates × 0.0025 |
+| rowid lookup / range | 0.5 + fraction of pages read |
+| secondary index scan | 0.5 + matches × (0.5 fetch + 0.01) |
+| hash join | inputs + (left rows + 2 × right rows) × 0.01 + output × 0.01 |
+| index nested-loop join | left + left rows × (probe + matches × fetch) |
+| nested-loop join | inputs + left rows × right rows × 0.0025 |
+
+Cardinalities come from `ANALYZE` (row count, page count, distinct values and
+NULL counts per column) and live row counts the engine maintains between
+`ANALYZE` runs. Without statistics, equality selects `1/ndv` (`ndv` = rows
+for unique columns, rows/10 otherwise), ranges 30%, `LIKE` 10%; equi-joins
+use `1/max(ndv_left, ndv_right)`.
+
+Two examples from the planner tests (5,000 orders over 200 customers, 4
+statuses):
+
+* `WHERE customer_id = 7` uses `orders_customer` (about 25 matching rows), but
+  `WHERE status = 'paid'` scans the table even though `status` is indexed:
+  25% selectivity makes 1,250 random fetches dearer than reading every page.
+* `orders o JOIN customers c ... WHERE c.id = 5` is reordered so the single
+  customer drives an index nested-loop join into `orders`; without the filter,
+  the same join becomes a hash join.
+
+Index ranges are allowed to be supersets: range bounds are inclusive and the
+original predicates are re-checked, while equalities an index enforces exactly
+are dropped from the filter.
+
+## Running it
+
+Requires Go 1.26.
+
+```sh
+go run ./cmd/sqe                    # in-memory database
+go run ./cmd/sqe shop.db            # file-backed (creates shop.db and shop.db-wal)
+go run ./cmd/sqe -f examples/shop.sql
+go run ./cmd/sqe -c "SELECT 1 + 1"
+```
+
+Shell commands: `.tables`, `.schema [table]`, `.stats` (buffer pool hit rate,
+WAL size, commits), `.checkpoint`, `.timer on|off`, `.read FILE`, `.quit`.
+Ctrl-C cancels the running statement.
+
+| Setting | Flag | Environment |
+| --- | --- | --- |
+| database file | first argument | `SQE_DB` |
+| buffer pool pages (4 KiB each) | `-pool` | `SQE_POOL_PAGES` |
+
+Docker:
+
+```sh
+docker build -t sqe .
+docker run --rm -it -v "$PWD/data:/data" sqe /data/shop.db
+docker run --rm sqe -f /examples/shop.sql
+```
+
+As a library:
+
+```go
+db, _ := engine.Open("app.db", engine.Options{PoolPages: 4096})
+defer db.Close()
+s := db.NewSession()
+defer s.Close()
+res, err := s.Query(ctx, "SELECT name FROM users WHERE id = 1")
+```
+
+## Testing
+
+```sh
+go test -race ./...                                              # everything
+go test ./internal/slt                                           # logic tests only
+go test ./internal/sql -run '^$' -fuzz FuzzParse -fuzztime 60s   # fuzzing
+go test ./internal/engine -run '^$' -bench . -benchmem           # benchmarks
+```
+
+* **Logic tests** (`testdata/slt/*.slt`): sqllogictest-style files covering
+  DDL/DML, expressions and NULL semantics, joins, aggregates, indexes and
+  transactions. Each file runs twice, with a 1,024-page pool and with an
+  8-page pool that forces constant eviction.
+* **Differential test**: 400 random predicates (mixed types, NULLs, ranges)
+  run against an indexed table and an identical unindexed one; results must
+  match.
+* **Crash tests**: an in-memory file type drops every write that was not
+  fsynced. Tests commit work, leave a transaction open, "crash", recover, and
+  check that exactly the committed work survived; another truncates the WAL
+  at many offsets inside a large commit and checks it is all-or-nothing.
+* **Concurrency tests**: concurrent transfer transactions with deadlock
+  retries keep the total balance invariant; lock tests cover upgrades,
+  deadlock cycles, timeouts and FIFO fairness.
+* **Fuzz tests**: parser round-trips, B+tree operations against a map model,
+  row decoding.
+
+## Benchmarks
+
+`go test ./internal/engine -run '^$' -bench . -benchtime 2s -benchmem` on a
+4-vCPU Intel Xeon @ 2.10 GHz cloud VM, file-backed database, 50,000 orders
+over 1,000 customers, 4,096-page buffer pool, after `ANALYZE`. Each operation
+includes parsing, planning and execution.
+
+| Benchmark | Plan | Time/op | Allocs/op |
+| --- | --- | ---: | ---: |
+| Insert, autocommit (fsync per row) | rowid append | 209 µs | 96 |
+| Insert, 1,000 rows per transaction, 1 index | rowid append + index | 46 µs | 103 |
+| `WHERE id = ?` | rowid lookup | 18 µs | 132 |
+| `COUNT(*) WHERE customer_id = ?` (~50 rows) | secondary index scan | 125 µs | 958 |
+| `GROUP BY status` over 50k rows | seq scan + hash aggregate | 23.7 ms | 204,805 |
+| customers ⋈ orders, `GROUP BY country` | hash join + hash aggregate | 42.5 ms | 463,100 |
+| customers ⋈ orders `WHERE c.id = ?` | rowid lookup + index NL join | 192 µs | 1,260 |
+| `ORDER BY total DESC LIMIT 10` | seq scan + full sort | 67 ms | 204,881 |
+
+The index lookup for one customer (125 µs) is about 190 times faster than the
+sequential scan the planner would otherwise need (a full pass over the table
+is about 24 ms). The two large rows of the table show where the next
+optimizations are: rows are decoded into freshly allocated slices (about 4
+allocations per row), and `ORDER BY ... LIMIT` sorts everything instead of
+keeping a top-N heap.
+
+## Limits and trade-offs
+
+* A row must fit in one B+tree cell (about 1 KB encoded); there are no
+  overflow pages yet, and an index key is limited to 512 bytes.
+* Pages freed by `DROP TABLE` are not reused (no free list), and deleted space
+  inside a tree is only reused by later inserts into the same key range.
+* Locks are per table, so writers to the same table serialize.
+* No subqueries, views, `ALTER TABLE`, outer joins other than `LEFT`, or
+  prepared statements yet.
+
+## Layout
+
+```
+cmd/sqe/            REPL and script runner
+internal/types/     values, comparison, arithmetic, row and key encodings
+internal/storage/   files, buffer pool, WAL, recovery, page transactions
+internal/btree/     B+tree over pages
+internal/lock/      lock manager (S/X, FIFO queues, deadlock detection)
+internal/sql/       lexer, AST, parser
+internal/catalog/   schema and statistics in the system tree
+internal/plan/      binder, rewrites, cost model, physical plans, expression compiler
+internal/exec/      Volcano iterators
+internal/engine/    sessions, transactions, DDL, DML
+internal/slt/       sqllogictest runner
+testdata/slt/       logic test files
+examples/           demo scripts
+```
