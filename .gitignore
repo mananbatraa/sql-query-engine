@@ -1,0 +1,6 @@
+/sqe
+*.db
+*.db-wal
+*.test
+*.out
+/bench/results/*.tmp
