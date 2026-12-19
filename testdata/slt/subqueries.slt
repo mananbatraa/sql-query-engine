@@ -1,0 +1,285 @@
+# Scalar, IN and EXISTS subqueries (correlated and not), derived tables,
+# and NULL semantics of IN / NOT IN.
+
+statement ok
+CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, city TEXT)
+
+statement ok
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, amount REAL, status TEXT)
+
+statement ok
+CREATE INDEX orders_customer ON orders (customer_id)
+
+statement ok
+INSERT INTO customers VALUES (1, 'ann', 'paris'), (2, 'ben', 'rome'), (3, 'cy', 'paris'), (4, 'dee', NULL)
+
+statement ok
+INSERT INTO orders VALUES (10, 1, 50.0, 'paid'), (11, 1, 20.5, 'open'), (12, 2, 99.0, 'paid'), (13, NULL, 5.0, 'open')
+
+# --- uncorrelated scalar subqueries -----------------------------------------
+
+query R
+SELECT (SELECT MAX(amount) FROM orders)
+----
+99
+
+query IR rowsort
+SELECT id, amount FROM orders WHERE amount > (SELECT AVG(amount) FROM orders)
+----
+10 50
+12 99
+
+# Zero rows: NULL.
+query B
+SELECT (SELECT id FROM orders WHERE amount > 1000) IS NULL
+----
+true
+
+statement error more than one row returned by a subquery
+SELECT (SELECT id FROM orders)
+
+statement error subquery must return only one column
+SELECT (SELECT id, amount FROM orders WHERE id = 10)
+
+# Index lookup driven by a subquery value.
+query T
+SELECT name FROM customers WHERE id = (SELECT customer_id FROM orders WHERE id = 12)
+----
+ben
+
+# --- correlated scalar subqueries -------------------------------------------
+
+query TIR rowsort
+SELECT c.name, (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id), (SELECT SUM(amount) FROM orders o WHERE o.customer_id = c.id) FROM customers c
+----
+ann 2 70.5
+ben 1 99
+cy 0 NULL
+dee 0 NULL
+
+query TR rowsort
+SELECT c.name, (SELECT MAX(o.amount) FROM orders o WHERE o.customer_id = c.id) AS top FROM customers c WHERE (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id) > 0
+----
+ann 50
+ben 99
+
+# Correlated subquery in ORDER BY.
+query T
+SELECT name FROM customers c ORDER BY (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id) DESC, name
+----
+ann
+ben
+cy
+dee
+
+# Correlated subquery over a grouped column.
+query TI rowsort
+SELECT city, (SELECT COUNT(*) FROM customers c2 WHERE c2.city = c.city) FROM customers c WHERE city IS NOT NULL GROUP BY city
+----
+paris 2
+rome 1
+
+statement error must appear in the GROUP BY clause
+SELECT city, (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id) FROM customers c GROUP BY city
+
+# Two levels: the innermost query reads the outermost row.
+query T rowsort
+SELECT c.name FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.amount > (SELECT MIN(o2.amount) FROM orders o2 WHERE o2.customer_id = c.id))
+----
+ann
+
+# --- EXISTS / NOT EXISTS ------------------------------------------------------
+
+query T rowsort
+SELECT name FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)
+----
+ann
+ben
+
+query T rowsort
+SELECT name FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)
+----
+cy
+dee
+
+query T rowsort
+SELECT name FROM customers c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id AND o.status = 'open') AND c.city = 'paris'
+----
+ann
+
+# Uncorrelated EXISTS is all or nothing.
+query I
+SELECT COUNT(*) FROM customers WHERE EXISTS (SELECT 1 FROM orders WHERE amount > 1000)
+----
+0
+
+query I
+SELECT COUNT(*) FROM customers WHERE NOT EXISTS (SELECT 1 FROM orders WHERE amount > 1000)
+----
+4
+
+# EXISTS with an aggregate always has a row.
+query I
+SELECT COUNT(*) FROM customers c WHERE EXISTS (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id)
+----
+4
+
+# EXISTS in the select list and under OR (not decorrelated).
+query TB rowsort
+SELECT name, EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.status = 'paid') FROM customers c
+----
+ann true
+ben true
+cy false
+dee false
+
+query T rowsort
+SELECT name FROM customers c WHERE city = 'rome' OR EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.amount < 30)
+----
+ann
+ben
+
+# Non-equality correlation.
+query T rowsort
+SELECT name FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id > c.id)
+----
+ann
+
+# --- IN / NOT IN --------------------------------------------------------------
+
+query T rowsort
+SELECT name FROM customers WHERE id IN (SELECT customer_id FROM orders WHERE status = 'paid')
+----
+ann
+ben
+
+query T rowsort
+SELECT name FROM customers c WHERE id IN (SELECT customer_id FROM orders o WHERE o.amount > 30 AND c.city = 'paris')
+----
+ann
+
+# Duplicates in the subquery do not duplicate outer rows.
+query I
+SELECT COUNT(*) FROM customers WHERE id IN (SELECT customer_id FROM orders)
+----
+2
+
+# orders.customer_id contains NULL, so NOT IN is never true.
+query I
+SELECT COUNT(*) FROM customers WHERE id NOT IN (SELECT customer_id FROM orders)
+----
+0
+
+query T rowsort
+SELECT name FROM customers WHERE id NOT IN (SELECT customer_id FROM orders WHERE customer_id IS NOT NULL)
+----
+cy
+dee
+
+# x IN (empty) is false and x NOT IN (empty) is true, even for NULL x.
+query BB
+SELECT NULL IN (SELECT id FROM orders WHERE id < 0), NULL NOT IN (SELECT id FROM orders WHERE id < 0)
+----
+false true
+
+query B
+SELECT NULL IN (SELECT id FROM orders) IS NULL
+----
+true
+
+query BB
+SELECT 3 IN (SELECT customer_id FROM orders), 1 IN (SELECT customer_id FROM orders)
+----
+NULL true
+
+# IN over an aggregate subquery (not decorrelated).
+query T
+SELECT name FROM customers WHERE id IN (SELECT customer_id FROM orders GROUP BY customer_id HAVING COUNT(*) > 1)
+----
+ann
+
+# Integer and real compare equal.
+query I
+SELECT COUNT(*) FROM orders WHERE amount IN (SELECT 50 UNION SELECT 99)
+----
+2
+
+# --- subqueries in DML ----------------------------------------------------------
+
+statement ok
+CREATE TABLE totals (customer_id INTEGER PRIMARY KEY, total REAL)
+
+statement ok
+INSERT INTO totals SELECT id, (SELECT SUM(amount) FROM orders o WHERE o.customer_id = c.id) FROM customers c
+
+query IR rowsort
+SELECT * FROM totals
+----
+1 70.5
+2 99
+3 NULL
+4 NULL
+
+statement ok
+UPDATE totals SET total = 0 WHERE total IS NULL AND customer_id IN (SELECT id FROM customers WHERE city = 'paris')
+
+query IR rowsort
+SELECT * FROM totals
+----
+1 70.5
+2 99
+3 0
+4 NULL
+
+# SET subqueries see the table as of statement start.
+statement ok
+UPDATE totals SET total = (SELECT MAX(total) FROM totals) WHERE customer_id <= 2
+
+query IR rowsort
+SELECT * FROM totals
+----
+1 99
+2 99
+3 0
+4 NULL
+
+statement ok
+DELETE FROM totals WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = totals.customer_id)
+
+query I rowsort
+SELECT customer_id FROM totals
+----
+1
+2
+
+statement ok
+INSERT INTO totals VALUES (5, (SELECT COUNT(*) FROM orders))
+
+query R
+SELECT total FROM totals WHERE customer_id = 5
+----
+4
+
+statement error cannot contain a subquery
+CREATE TABLE bad (x INTEGER DEFAULT (SELECT 1))
+
+# --- derived tables -------------------------------------------------------------
+
+query TR rowsort
+SELECT t.name, t.spent FROM (SELECT c.name, SUM(o.amount) AS spent FROM customers c JOIN orders o ON o.customer_id = c.id GROUP BY c.name) AS t WHERE t.spent > 80
+----
+ben 99
+
+query TI rowsort
+SELECT c.name, x.n FROM customers c JOIN (SELECT customer_id, COUNT(*) AS n FROM orders GROUP BY customer_id) x ON x.customer_id = c.id
+----
+ann 2
+ben 1
+
+query I
+SELECT COUNT(*) FROM (SELECT DISTINCT city FROM customers) d
+----
+3
+
+statement error needs an alias
+SELECT * FROM (SELECT 1)

@@ -111,3 +111,40 @@ func BenchmarkSortLimit(b *testing.B) {
 		query(b, s, "SELECT id, total FROM orders ORDER BY total DESC LIMIT 10")
 	}
 }
+
+// The three subquery benchmarks ask the same question (customers with a
+// voided order over 9,000) through different plans.
+
+func BenchmarkExistsSemiJoin(b *testing.B) {
+	_, s := benchDB(b, 50000)
+	b.ResetTimer()
+	for range b.N {
+		query(b, s, "SELECT COUNT(*) FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.status = 'void' AND o.total > 9000)")
+	}
+}
+
+func BenchmarkExistsCorrelatedSubPlan(b *testing.B) {
+	_, s := benchDB(b, 50000)
+	b.ResetTimer()
+	for range b.N {
+		// OR FALSE keeps the planner from decorrelating: one index probe per
+		// customer instead.
+		query(b, s, "SELECT COUNT(*) FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.status = 'void' AND o.total > 9000) OR FALSE")
+	}
+}
+
+func BenchmarkCorrelatedScalarSubquery(b *testing.B) {
+	_, s := benchDB(b, 50000)
+	b.ResetTimer()
+	for range b.N {
+		query(b, s, "SELECT c.id, (SELECT MAX(total) FROM orders o WHERE o.customer_id = c.id) FROM customers c WHERE c.country = 'jp'")
+	}
+}
+
+func BenchmarkUnion(b *testing.B) {
+	_, s := benchDB(b, 50000)
+	b.ResetTimer()
+	for range b.N {
+		query(b, s, "SELECT customer_id FROM orders WHERE status = 'void' UNION SELECT id FROM customers WHERE country = 'jp'")
+	}
+}

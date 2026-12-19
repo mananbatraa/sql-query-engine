@@ -1,0 +1,92 @@
+# UNION, UNION ALL, INTERSECT and EXCEPT.
+
+statement ok
+CREATE TABLE a (x INTEGER, y TEXT)
+
+statement ok
+CREATE TABLE b (x INTEGER, y TEXT)
+
+statement ok
+INSERT INTO a VALUES (1, 'one'), (2, 'two'), (2, 'two'), (3, 'three'), (NULL, 'null')
+
+statement ok
+INSERT INTO b VALUES (2, 'two'), (3, 'drei'), (4, 'four'), (NULL, 'null')
+
+query IT rowsort
+SELECT x, y FROM a UNION SELECT x, y FROM b
+----
+1 one
+2 two
+3 drei
+3 three
+4 four
+NULL null
+
+query I
+SELECT COUNT(*) FROM (SELECT x FROM a UNION ALL SELECT x FROM b) u
+----
+9
+
+query IT rowsort
+SELECT x, y FROM a INTERSECT SELECT x, y FROM b
+----
+2 two
+NULL null
+
+query IT rowsort
+SELECT x, y FROM a EXCEPT SELECT x, y FROM b
+----
+1 one
+3 three
+
+# ORDER BY and LIMIT apply to the whole compound, by name or position.
+query I
+SELECT x FROM a UNION SELECT x FROM b ORDER BY x DESC LIMIT 3
+----
+4
+3
+2
+
+query IT
+SELECT x, y FROM a WHERE x > 1 UNION ALL SELECT x, y FROM b WHERE x > 3 ORDER BY 2, 1
+----
+4 four
+3 three
+2 two
+2 two
+
+# Left to right: (a UNION b) EXCEPT b.
+query I rowsort
+SELECT x FROM a UNION SELECT x FROM b EXCEPT SELECT x FROM b
+----
+1
+
+# Columns of mixed numeric types meet.
+query R rowsort
+SELECT 1.0 UNION SELECT 1 UNION SELECT 2.5
+----
+1
+2.5
+
+statement error must have the same number of columns
+SELECT x FROM a UNION SELECT x, y FROM b
+
+statement error does not match any column
+SELECT x FROM a UNION SELECT x FROM b ORDER BY y
+
+# A compound query as a subquery and as an INSERT source.
+query I rowsort
+SELECT x FROM a WHERE x IN (SELECT x FROM b INTERSECT SELECT 3)
+----
+3
+
+statement ok
+CREATE TABLE c (x INTEGER)
+
+statement ok
+INSERT INTO c SELECT x FROM a UNION SELECT x FROM b
+
+query I
+SELECT COUNT(*) FROM c
+----
+5
