@@ -75,15 +75,39 @@ Built the whole engine from an empty repo, standard library only (Go 1.26):
   (235 records, each run with two pool sizes) + 3 fuzz targets (FuzzParse
   fuzzed 45 s locally). `golangci-lint` v2.16.0: 0 issues.
 
-## Next steps (run 3)
+## Run 3 (Dec 19, 11:50 PM IST) — final polish
+
+- `ALTER TABLE ADD [COLUMN] [IF NOT EXISTS]`: O(1) "fast default". Stored
+  rows carry their column count; the catalog keeps the encoded value older,
+  shorter rows read for each added column (`Column.Missing`) and
+  `exec.DecodeTableRow` fills it in. `NOT NULL` needs a non-NULL default on a
+  non-empty table; `UNIQUE` builds an implicit index over existing rows
+  (shared `backfillIndex` with `CREATE INDEX`); `PRIMARY KEY` is rejected.
+- `ALTER TABLE RENAME [COLUMN] a TO b` and `ALTER TABLE RENAME TO t2`
+  (indexes, stats and the session's rowid counter follow the table).
+  Catalog updates are copy-on-write; all of it is transactional DDL.
+- New keywords ALTER/ADD/COLUMN/RENAME/TO are non-reserved (still usable as
+  identifiers).
+- Tests: `alter.slt` (incl. rollback of a failed ALTER inside a transaction),
+  `edgecases.slt` (NULL ordering via indexes, `IN (..., NULL)`, 200-element
+  IN lists, empty aggregates, LIMIT/OFFSET bounds, 4-deep correlated
+  nesting), `TestAlterTableSurvivesReopen`, parser round-trip cases.
+- README: schema-change design section, SQL table, limits; REPL help.
+
+### Test status (final)
+
+- `go test -race ./...`: all pass. 53 Go test functions + 10 logic files
+  (301 records, each run with two pool sizes) + 3 fuzz targets (FuzzParse
+  fuzzed 30 s after the parser change). `golangci-lint` v2.16.0: 0 issues.
+
+## Slot finished
+
+This was the last run of the Dec 19 slot. Ideas if the project is revisited:
 
 1. Executor speed: fewer allocations per row in scans (reuse row buffers,
    decode only needed columns, shrink types.Value).
-2. `ALTER TABLE ADD COLUMN` (row decoding already pads missing columns),
-   a free list so `DROP TABLE` pages get reused.
+2. A free list so `DROP TABLE` pages get reused; `DROP COLUMN`.
 3. Add subplan costs to the outer estimate; decorrelate scalar aggregates
-   (`(SELECT SUM(...) WHERE o.c = c.id)` into a grouped left join).
+   into grouped left joins.
 4. A `database/sql` driver and a comparison benchmark against SQLite
    (separate module to keep the engine dependency-free).
-5. More logic files for edge cases (NULL ordering in indexes, large IN
-   lists, deep nesting).

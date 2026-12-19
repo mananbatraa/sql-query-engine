@@ -20,7 +20,7 @@ Project o.id  (rows=10 cost=6.27)
 
 | Area | Implemented |
 | --- | --- |
-| SQL | `CREATE/DROP TABLE`, `CREATE [UNIQUE]/DROP INDEX`, `INSERT ... VALUES` and `INSERT ... SELECT`, `SELECT` with `WHERE`, inner/left/cross joins, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` (by expression, alias or position), `LIMIT`/`OFFSET`, `UNION [ALL]`/`INTERSECT`/`EXCEPT`, subqueries (scalar, `[NOT] IN`, `[NOT] EXISTS`, correlated to any depth, in `SELECT`, `WHERE`, `HAVING`, `ORDER BY` and DML), derived tables in `FROM`, `UPDATE`, `DELETE`, `BEGIN`/`COMMIT`/`ROLLBACK`, `EXPLAIN [ANALYZE]`, `ANALYZE` |
+| SQL | `CREATE/DROP TABLE`, `ALTER TABLE` (`ADD COLUMN`, `RENAME COLUMN`, `RENAME TO`), `CREATE [UNIQUE]/DROP INDEX`, `INSERT ... VALUES` and `INSERT ... SELECT`, `SELECT` with `WHERE`, inner/left/cross joins, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` (by expression, alias or position), `LIMIT`/`OFFSET`, `UNION [ALL]`/`INTERSECT`/`EXCEPT`, subqueries (scalar, `[NOT] IN`, `[NOT] EXISTS`, correlated to any depth, in `SELECT`, `WHERE`, `HAVING`, `ORDER BY` and DML), derived tables in `FROM`, `UPDATE`, `DELETE`, `BEGIN`/`COMMIT`/`ROLLBACK`, `EXPLAIN [ANALYZE]`, `ANALYZE` |
 | Types | `INTEGER`, `REAL`, `TEXT`, `BOOLEAN`, `NULL` with three-valued logic |
 | Expressions | arithmetic with overflow checks, comparisons, `AND/OR/NOT`, `IS [NOT] NULL`, `[NOT] IN`, `[NOT] BETWEEN`, `[NOT] LIKE`, `CASE`, `CAST`, `\|\|`, scalar functions (`ABS`, `LOWER`, `UPPER`, `LENGTH`, `SUBSTR`, `TRIM`, `REPLACE`, `ROUND`, `COALESCE`, `IFNULL`, `NULLIF`, `TYPEOF`), aggregates `COUNT/SUM/AVG/MIN/MAX` with `DISTINCT` |
 | Constraints | `PRIMARY KEY` (single or composite), `UNIQUE`, `NOT NULL`, `DEFAULT` |
@@ -130,6 +130,20 @@ version, so checkpoints never wait for open transactions.
 Full-page images make the log larger than a logical log would be, in exchange
 for recovery that is simple to reason about: replay is idempotent, and torn
 data-file writes are repaired by the next replay.
+
+### Schema changes without rewriting rows
+
+`ALTER TABLE ... ADD COLUMN c ... DEFAULT x` is O(1), like PostgreSQL's
+"fast default": rows are stored with a column count, so rows written before
+the column existed are simply shorter. The catalog keeps, per column, the
+encoded value such rows read for it (`Column.Missing`), and the row decoder
+fills it in. New rows get the full width. `NOT NULL` without a non-NULL
+default is rejected on a non-empty table, and `UNIQUE` builds its index over
+the existing rows in the same transaction (so a shared non-NULL default
+fails). `RENAME COLUMN` only touches the catalog because indexes and stats
+refer to columns by position; `RENAME TO` repoints the table's indexes and
+stats. All of it is transactional DDL: a `ROLLBACK` or a failed statement
+restores the old catalog from the restored pages.
 
 ## Transactions and isolation: strict 2PL
 
@@ -315,7 +329,9 @@ go test ./internal/engine -run '^$' -bench . -benchmem           # benchmarks
 
 * **Logic tests** (`testdata/slt/*.slt`): sqllogictest-style files covering
   DDL/DML, expressions and NULL semantics, joins, aggregates, indexes,
-  transactions, subqueries and set operations. Each file runs twice, with a 1,024-page pool and with an
+  transactions, subqueries, set operations, `ALTER TABLE` and edge cases
+  (NULL ordering through indexes, long `IN` lists, deep nesting, empty
+  inputs). Each file runs twice, with a 1,024-page pool and with an
   8-page pool that forces constant eviction.
 * **Differential tests**: 400 random predicates (mixed types, NULLs, ranges)
   run against an indexed table and an identical unindexed one; results must
@@ -379,7 +395,9 @@ row), which is where the remaining scan time goes.
 * Pages freed by `DROP TABLE` are not reused (no free list), and deleted space
   inside a tree is only reused by later inserts into the same key range.
 * Locks are per table, so writers to the same table serialize.
-* No views, `ALTER TABLE`, outer joins other than `LEFT`, `LATERAL` or
+* `ALTER TABLE` has no `DROP COLUMN` or type changes, and an added column
+  cannot be a `PRIMARY KEY`.
+* No views, outer joins other than `LEFT`, `LATERAL` or
   correlated derived tables, or prepared statements yet. Subquery costs are
   not added to the outer plan's estimates.
 
