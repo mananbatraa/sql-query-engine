@@ -402,7 +402,7 @@ func (s *Session) run(ctx context.Context, t *txn, st sql.Statement) (*Result, e
 			return nil, err
 		}
 		return s.runDelete(ctx, t, st)
-	case *sql.CreateTable, *sql.DropTable, *sql.CreateIndex, *sql.DropIndex, *sql.Analyze:
+	case *sql.CreateTable, *sql.DropTable, *sql.AlterTable, *sql.CreateIndex, *sql.DropIndex, *sql.Analyze:
 		// DDL takes the catalog exclusively, which excludes every other
 		// statement (they all hold the catalog shared).
 		if err := s.lockFor(ctx, t, lock.Exclusive, nil, nil); err != nil {

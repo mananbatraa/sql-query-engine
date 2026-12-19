@@ -227,9 +227,10 @@ func DecodeTableRow(t *catalog.Table, key, val []byte) (types.Row, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Rows written before a column existed would be shorter; pad with NULL.
-	for len(r) < len(t.Columns) {
-		r = append(r, types.Null)
+	// Rows written before ALTER TABLE ADD COLUMN are shorter: fill in the
+	// value the column had when it was added (its DEFAULT, or NULL).
+	for i := len(r); i < len(t.Columns); i++ {
+		r = append(r, t.MissingValue(i))
 	}
 	return append(r, types.Int(id)), nil
 }

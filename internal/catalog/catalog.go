@@ -28,6 +28,10 @@ type Column struct {
 	Type    types.Type `json:"type"`
 	NotNull bool       `json:"not_null,omitempty"`
 	Default string     `json:"default,omitempty"` // SQL text of the DEFAULT expression
+	// Missing is the encoded value that rows stored before the column was
+	// added (ALTER TABLE ADD COLUMN) read for it; empty means NULL. Keeping
+	// it here makes ADD COLUMN ... DEFAULT x O(1): old rows are not rewritten.
+	Missing []byte `json:"missing,omitempty"`
 }
 
 // Table describes a table. Rows live in a B+tree keyed by rowid.
@@ -37,6 +41,32 @@ type Table struct {
 	Root       storage.PageID `json:"root"`
 	RowIDCol   int            `json:"rowid_col"` // INTEGER PRIMARY KEY column that is the rowid, or -1
 	PrimaryKey []int          `json:"primary_key,omitempty"`
+
+	missing []types.Value // decoded Column.Missing, see prepare
+}
+
+// prepare decodes the columns' missing values.
+func (t *Table) prepare() error {
+	t.missing = make([]types.Value, len(t.Columns))
+	for i, c := range t.Columns {
+		if len(c.Missing) == 0 {
+			continue
+		}
+		r, err := types.DecodeRow(c.Missing)
+		if err != nil || len(r) != 1 {
+			return fmt.Errorf("table %s column %s: bad missing value", t.Name, c.Name)
+		}
+		t.missing[i] = r[0]
+	}
+	return nil
+}
+
+// MissingValue is the value of column i for rows stored before it was added.
+func (t *Table) MissingValue(i int) types.Value {
+	if i < len(t.missing) {
+		return t.missing[i]
+	}
+	return types.Null
 }
 
 // ColumnIndex returns the position of a column, or -1.
@@ -129,6 +159,9 @@ func Load(tx *storage.Tx) (*Catalog, error) {
 			if err := json.Unmarshal(v, t); err != nil {
 				return nil, fmt.Errorf("catalog entry %q: %w", k, err)
 			}
+			if err := t.prepare(); err != nil {
+				return nil, err
+			}
 			c.tables[name] = t
 		case "i":
 			ix := &Index{}
@@ -211,6 +244,9 @@ func (c *Catalog) CreateTable(tx *storage.Tx, t *Table) error {
 		return err
 	}
 	t.Root = root
+	if err := t.prepare(); err != nil {
+		return err
+	}
 	if err := put(tx, "t:"+t.Name, t); err != nil {
 		return err
 	}
@@ -236,6 +272,93 @@ func (c *Catalog) DropTable(tx *storage.Tx, name string) error {
 	}
 	delete(c.tables, name)
 	delete(c.stats, name)
+	return nil
+}
+
+// AddColumn appends a column to a table. missing is the value rows already
+// stored read for it.
+func (c *Catalog) AddColumn(tx *storage.Tx, table string, col Column, missing types.Value) error {
+	old, ok := c.tables[table]
+	if !ok {
+		return fmt.Errorf("table %s %w", table, ErrNotFound)
+	}
+	if old.ColumnIndex(col.Name) >= 0 {
+		return fmt.Errorf("column %s.%s %w", table, col.Name, ErrExists)
+	}
+	if !missing.IsNull() {
+		col.Missing = types.EncodeRow(nil, types.Row{missing})
+	}
+	// Copy-on-write so plans built against the old definition stay valid.
+	t := *old
+	t.Columns = append(append([]Column(nil), old.Columns...), col)
+	if err := t.prepare(); err != nil {
+		return err
+	}
+	if err := put(tx, "t:"+table, &t); err != nil {
+		return err
+	}
+	c.tables[table] = &t
+	return nil
+}
+
+// RenameColumn renames column i of a table. Indexes and stats refer to
+// columns by position, so nothing else changes.
+func (c *Catalog) RenameColumn(tx *storage.Tx, table string, i int, name string) error {
+	old, ok := c.tables[table]
+	if !ok {
+		return fmt.Errorf("table %s %w", table, ErrNotFound)
+	}
+	if old.ColumnIndex(name) >= 0 {
+		return fmt.Errorf("column %s.%s %w", table, name, ErrExists)
+	}
+	t := *old
+	t.Columns = append([]Column(nil), old.Columns...)
+	t.Columns[i].Name = name
+	if err := put(tx, "t:"+table, &t); err != nil {
+		return err
+	}
+	c.tables[table] = &t
+	return nil
+}
+
+// RenameTable renames a table and repoints its indexes and stats. Index
+// names (including generated ones like t_pkey) are kept.
+func (c *Catalog) RenameTable(tx *storage.Tx, from, to string) error {
+	old, ok := c.tables[from]
+	if !ok {
+		return fmt.Errorf("table %s %w", from, ErrNotFound)
+	}
+	if _, ok := c.tables[to]; ok {
+		return fmt.Errorf("table %s %w", to, ErrExists)
+	}
+	for _, ix := range c.TableIndexes(from) {
+		nix := *ix
+		nix.Table = to
+		if err := put(tx, "i:"+ix.Name, &nix); err != nil {
+			return err
+		}
+		c.indexes[ix.Name] = &nix
+	}
+	t := *old
+	t.Name = to
+	if err := del(tx, "t:"+from); err != nil {
+		return err
+	}
+	if err := put(tx, "t:"+to, &t); err != nil {
+		return err
+	}
+	delete(c.tables, from)
+	c.tables[to] = &t
+	if st, ok := c.stats[from]; ok {
+		if err := del(tx, "s:"+from); err != nil {
+			return err
+		}
+		if err := put(tx, "s:"+to, st); err != nil {
+			return err
+		}
+		delete(c.stats, from)
+		c.stats[to] = st
+	}
 	return nil
 }
 

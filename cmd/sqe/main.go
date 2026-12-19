@@ -252,8 +252,8 @@ func FormatTable(res *engine.Result) string {
 	return b.String()
 }
 
-const help = `Statements end with ';'. Supported SQL: CREATE/DROP TABLE, CREATE [UNIQUE]/DROP INDEX,
-INSERT (VALUES or SELECT), SELECT (joins, GROUP BY, HAVING, ORDER BY, LIMIT), UPDATE, DELETE,
+const help = `Statements end with ';'. Supported SQL: CREATE/DROP TABLE, ALTER TABLE (ADD COLUMN, RENAME COLUMN, RENAME TO),
+CREATE [UNIQUE]/DROP INDEX, INSERT (VALUES or SELECT), SELECT (joins, GROUP BY, HAVING, ORDER BY, LIMIT), UPDATE, DELETE,
 BEGIN/COMMIT/ROLLBACK, EXPLAIN [ANALYZE], ANALYZE.
 
 Shell commands:

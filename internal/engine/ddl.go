@@ -31,6 +31,8 @@ func (s *Session) runDDL(ctx context.Context, t *txn, st sql.Statement) (*Result
 		t.ddlTables[st.Name] = true
 		delete(t.nextRowID, st.Name)
 		return &Result{Tag: "DROP TABLE"}, nil
+	case *sql.AlterTable:
+		return s.alterTable(ctx, t, st)
 	case *sql.CreateIndex:
 		return s.createIndex(ctx, t, st)
 	case *sql.DropIndex:
@@ -166,29 +168,126 @@ func (s *Session) createIndex(ctx context.Context, t *txn, st *sql.CreateIndex) 
 	if err := t.cat.CreateIndex(t.st, ix); err != nil {
 		return nil, err
 	}
-	// Backfill from the table.
+	if err := backfillIndex(ctx, t, tbl, ix); err != nil {
+		return nil, err
+	}
+	return &Result{Tag: "CREATE INDEX"}, nil
+}
+
+// backfillIndex adds every existing row of tbl to the new index ix,
+// enforcing uniqueness.
+func backfillIndex(ctx context.Context, t *txn, tbl *catalog.Table, ix *catalog.Index) error {
 	tree := btree.Open(t.st, ix.Root)
 	c := btree.Open(t.st, tbl.Root).First()
 	for ; c.Valid(); c.Next() {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		row, err := exec.DecodeTableRow(tbl, c.Key(), c.Value())
 		if err != nil {
-			return nil, err
+			return err
 		}
 		rowid := row[len(row)-1].I
 		if err := checkUnique(t, tbl, ix, row, rowid); err != nil {
-			return nil, err
+			return err
 		}
 		if err := tree.Insert(exec.IndexKey(ix, row, rowid), nil); err != nil {
+			return err
+		}
+	}
+	return c.Err()
+}
+
+func (s *Session) alterTable(ctx context.Context, t *txn, st *sql.AlterTable) (*Result, error) {
+	res := &Result{Tag: "ALTER TABLE"}
+	tbl, err := t.cat.Table(st.Name)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case st.AddColumn != nil:
+		return s.addColumn(ctx, t, tbl, st)
+	case st.RenameColumn != "":
+		i := tbl.ColumnIndex(st.RenameColumn)
+		if i < 0 {
+			return nil, fmt.Errorf("column %q does not exist", st.RenameColumn)
+		}
+		if err := t.cat.RenameColumn(t.st, tbl.Name, i, st.NewName); err != nil {
+			return nil, err
+		}
+		return res, nil
+	default:
+		if err := t.cat.RenameTable(t.st, tbl.Name, st.NewName); err != nil {
+			return nil, err
+		}
+		t.ddlTables[tbl.Name] = true
+		t.ddlTables[st.NewName] = true
+		if id, ok := t.nextRowID[tbl.Name]; ok {
+			t.nextRowID[st.NewName] = id
+			delete(t.nextRowID, tbl.Name)
+		}
+		return res, nil
+	}
+}
+
+// addColumn appends a column without rewriting rows: existing rows read the
+// column's DEFAULT (or NULL) through the catalog's missing value.
+func (s *Session) addColumn(ctx context.Context, t *txn, tbl *catalog.Table, st *sql.AlterTable) (*Result, error) {
+	c := st.AddColumn
+	if tbl.ColumnIndex(c.Name) >= 0 {
+		if st.IfNotExists {
+			return &Result{Tag: "ALTER TABLE"}, nil
+		}
+		return nil, fmt.Errorf("column %s.%s %w", tbl.Name, c.Name, catalog.ErrExists)
+	}
+	if c.PrimaryKey {
+		return nil, errors.New("cannot add a PRIMARY KEY column to an existing table")
+	}
+	col := catalog.Column{Name: c.Name, Type: c.Type, NotNull: c.NotNull}
+	missing := types.Null
+	if c.Default != nil {
+		if hasSubquery(c.Default) {
+			return nil, fmt.Errorf("DEFAULT for %s cannot contain a subquery", c.Name)
+		}
+		v, err := plan.New(t.cat, nil).EvalConst(c.Default)
+		if err != nil {
+			return nil, fmt.Errorf("DEFAULT for %s must be a constant: %w", c.Name, err)
+		}
+		if missing, err = types.Coerce(v, c.Type); err != nil {
+			return nil, fmt.Errorf("DEFAULT for %s: %w", c.Name, err)
+		}
+		col.Default = c.Default.String()
+	}
+	if c.NotNull && missing.IsNull() {
+		cur := btree.Open(t.st, tbl.Root).First()
+		if cur.Valid() {
+			return nil, &ConstraintError{fmt.Sprintf("NOT NULL constraint failed: %s.%s has existing rows and no non-NULL DEFAULT", tbl.Name, c.Name)}
+		}
+		if err := cur.Err(); err != nil {
 			return nil, err
 		}
 	}
-	if err := c.Err(); err != nil {
+	if err := t.cat.AddColumn(t.st, tbl.Name, col, missing); err != nil {
 		return nil, err
 	}
-	return &Result{Tag: "CREATE INDEX"}, nil
+	t.ddlTables[tbl.Name] = true
+	if c.Unique {
+		ntbl, err := t.cat.Table(tbl.Name)
+		if err != nil {
+			return nil, err
+		}
+		ix := &catalog.Index{
+			Name: fmt.Sprintf("%s_%s_key", tbl.Name, c.Name), Table: tbl.Name,
+			Columns: []int{len(ntbl.Columns) - 1}, Unique: true, Implicit: true,
+		}
+		if err := t.cat.CreateIndex(t.st, ix); err != nil {
+			return nil, err
+		}
+		if err := backfillIndex(ctx, t, ntbl, ix); err != nil {
+			return nil, err
+		}
+	}
+	return &Result{Tag: "ALTER TABLE"}, nil
 }
 
 func (s *Session) analyze(ctx context.Context, t *txn, st *sql.Analyze) (*Result, error) {
