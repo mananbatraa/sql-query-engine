@@ -29,6 +29,7 @@ Built the whole engine from an empty repo, standard library only (Go 1.26):
 - `internal/engine`: sessions, autocommit and explicit transactions,
   statement-level atomicity, DDL incl. transactional DDL, constraints,
   INSERT...SELECT, UPDATE/DELETE via planned target scans, live row counts.
+- Top-N heap for ORDER BY ... LIMIT; key-buffer reuse in hash join/aggregate.
 - `cmd/sqe` REPL, `examples/shop.sql`, Dockerfile, CI (lint, race tests,
   fuzz, bench smoke, demo script, docker smoke), README with architecture,
   design decisions and benchmark table.
@@ -41,8 +42,8 @@ Built the whole engine from an empty repo, standard library only (Go 1.26):
 
 ## Next steps (runs 2 and 3)
 
-1. Executor speed: Top-N heap for `ORDER BY ... LIMIT`; fewer allocations per
-   row in scans (reuse row buffers, decode only needed columns).
+1. Executor speed: fewer allocations per row in scans (reuse row buffers,
+   decode only needed columns, shrink types.Value). Top-N heap is done.
 2. Overflow pages for large rows; a free list so `DROP TABLE` pages get reused.
 3. Subqueries (`IN (SELECT ...)`, scalar subqueries, `EXISTS`), `ALTER TABLE
    ADD COLUMN` (row decoding already pads missing columns), `UNION ALL`.

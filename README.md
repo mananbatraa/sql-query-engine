@@ -25,7 +25,7 @@ Project o.id  (rows=10 cost=6.27)
 | Expressions | arithmetic with overflow checks, comparisons, `AND/OR/NOT`, `IS [NOT] NULL`, `[NOT] IN`, `[NOT] BETWEEN`, `[NOT] LIKE`, `CASE`, `CAST`, `\|\|`, scalar functions (`ABS`, `LOWER`, `UPPER`, `LENGTH`, `SUBSTR`, `TRIM`, `REPLACE`, `ROUND`, `COALESCE`, `IFNULL`, `NULLIF`, `TYPEOF`), aggregates `COUNT/SUM/AVG/MIN/MAX` with `DISTINCT` |
 | Constraints | `PRIMARY KEY` (single or composite), `UNIQUE`, `NOT NULL`, `DEFAULT` |
 | Planner | predicate pushdown, rowid point/range lookups, secondary index scans (equality prefix + range), cost-based join ordering (dynamic programming up to 10 tables, greedy beyond), hash join / index nested-loop join / nested-loop join selection, statistics from `ANALYZE` |
-| Executor | Volcano `Open/Next/Close` iterators: sequential scan, index scan, filter, project, three join operators, hash aggregate, sort, distinct, limit |
+| Executor | Volcano `Open/Next/Close` iterators: sequential scan, index scan, filter, project, three join operators, hash aggregate, sort and top-N, distinct, limit |
 | Storage | 4 KiB slotless pages, B+trees with linked leaves, LRU buffer pool with pin counts |
 | Durability | redo-only WAL of page images with CRC32C framing, fsync on commit, crash recovery that replays committed transactions and ignores torn tails, checkpoints |
 | Transactions | strict two-phase locking on tables (serializable), deadlock detection on the wait-for graph, FIFO lock queues, statement-level atomicity inside transactions |
@@ -274,21 +274,27 @@ includes parsing, planning and execution.
 
 | Benchmark | Plan | Time/op | Allocs/op |
 | --- | --- | ---: | ---: |
-| Insert, autocommit (fsync per row) | rowid append | 209 µs | 96 |
-| Insert, 1,000 rows per transaction, 1 index | rowid append + index | 46 µs | 103 |
-| `WHERE id = ?` | rowid lookup | 18 µs | 132 |
-| `COUNT(*) WHERE customer_id = ?` (~50 rows) | secondary index scan | 125 µs | 958 |
-| `GROUP BY status` over 50k rows | seq scan + hash aggregate | 23.7 ms | 204,805 |
-| customers ⋈ orders, `GROUP BY country` | hash join + hash aggregate | 42.5 ms | 463,100 |
-| customers ⋈ orders `WHERE c.id = ?` | rowid lookup + index NL join | 192 µs | 1,260 |
-| `ORDER BY total DESC LIMIT 10` | seq scan + full sort | 67 ms | 204,881 |
+| Insert, autocommit (fsync per row) | rowid append | 201 µs | 96 |
+| Insert, 1,000 rows per transaction, 1 index | rowid append + index | 46 µs | 104 |
+| `WHERE id = ?` | rowid lookup | 17 µs | 132 |
+| `COUNT(*) WHERE customer_id = ?` (~50 rows) | secondary index scan | 166 µs | 958 |
+| `GROUP BY status` over 50k rows | seq scan + hash aggregate | 20.7 ms | 154,804 |
+| customers ⋈ orders, `GROUP BY country` | hash join + hash aggregate | 33.6 ms | 210,097 |
+| customers ⋈ orders `WHERE c.id = ?` | rowid lookup + index NL join | 194 µs | 1,260 |
+| `ORDER BY total DESC LIMIT 10` | seq scan + top-N heap | 18.1 ms | 204,774 |
 
-The index lookup for one customer (125 µs) is about 190 times faster than the
+The index lookup for one customer (166 µs) is over 100 times faster than the
 sequential scan the planner would otherwise need (a full pass over the table
-is about 24 ms). The two large rows of the table show where the next
-optimizations are: rows are decoded into freshly allocated slices (about 4
-allocations per row), and `ORDER BY ... LIMIT` sorts everything instead of
-keeping a top-N heap.
+is about 20 ms). Two optimizations from this first round of profiling:
+
+* `ORDER BY ... LIMIT n` became a bounded heap (`TopN` in `EXPLAIN`) instead
+  of a full sort: 67 ms to 18 ms.
+* hash join and hash aggregate reuse one key buffer, and decoded rows reserve
+  exactly one extra slot for the rowid: the join went from 42.5 ms to 33.6 ms
+  and allocations per join dropped from 463k to 210k.
+
+Rows are still decoded into freshly allocated slices (about 3 allocations per
+row), which is where the remaining scan time goes.
 
 ## Limits and trade-offs
 
