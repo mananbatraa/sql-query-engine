@@ -89,6 +89,61 @@ func TestPersistenceAcrossReopen(t *testing.T) {
 	}
 }
 
+// TestAlterTableSurvivesReopen checks that ALTER TABLE changes, including
+// the missing value old rows read for an added column, are durable.
+func TestAlterTableSurvivesReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	db, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := db.NewSession()
+	mustExec(t, s, `CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);
+		INSERT INTO t (a) VALUES ('x'), ('y');
+		ALTER TABLE t ADD COLUMN n INTEGER NOT NULL DEFAULT 7;
+		ALTER TABLE t ADD COLUMN m TEXT UNIQUE;
+		INSERT INTO t (a, n, m) VALUES ('z', 1, 'q');
+		ALTER TABLE t RENAME COLUMN a TO name;
+		ALTER TABLE t RENAME TO u;
+		ANALYZE u`)
+	s.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s = db.NewSession()
+	want := []string{"1|x|7|NULL", "2|y|7|NULL", "3|z|1|q"}
+	if got := query(t, s, "SELECT id, name, n, m FROM u ORDER BY id"); !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if _, err := s.Exec(bg, "INSERT INTO u (name, m) VALUES ('w', 'q')"); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+		t.Fatalf("unique index on added column after reopen: %v", err)
+	}
+	mustExec(t, s, "INSERT INTO u (name) VALUES ('w')")
+	if got := query(t, s, "SELECT id, n FROM u WHERE name = 'w'"); !slices.Equal(got, []string{"4|7"}) {
+		t.Fatalf("default and rowid after rename: %v", got)
+	}
+	var found bool
+	for _, ti := range db.Schema() {
+		if ti.Name == "u" {
+			found = true
+			if !strings.Contains(ti.DDL, `"n" INTEGER NOT NULL DEFAULT 7`) && !strings.Contains(ti.DDL, "n INTEGER NOT NULL DEFAULT 7") {
+				t.Errorf("schema DDL: %s", ti.DDL)
+			}
+			if ti.Rows != 3 {
+				t.Errorf("stats moved with rename: rows = %d", ti.Rows)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("renamed table missing from schema")
+	}
+}
+
 // TestCrashRecovery commits some transactions, leaves one open, "crashes"
 // (dropping everything not fsynced) and checks that exactly the committed
 // work is visible after recovery.

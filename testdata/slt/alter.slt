@@ -1,0 +1,152 @@
+# ALTER TABLE: ADD COLUMN (O(1): old rows read the DEFAULT through the
+# catalog instead of being rewritten), RENAME COLUMN, RENAME TO.
+
+statement ok
+CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)
+
+statement ok
+INSERT INTO items (name) VALUES ('apple'), ('pear'), ('plum')
+
+statement ok
+CREATE INDEX items_name ON items (name)
+
+# A column without DEFAULT reads NULL for existing rows.
+statement ok
+ALTER TABLE items ADD COLUMN note TEXT
+
+# A DEFAULT is what existing rows see, and what new rows get when omitted.
+statement ok
+ALTER TABLE items ADD qty INTEGER NOT NULL DEFAULT 1
+
+statement ok
+ALTER TABLE items ADD COLUMN price REAL DEFAULT 2
+
+query ITTIR rowsort
+SELECT * FROM items
+----
+1 apple NULL 1 2
+2 pear NULL 1 2
+3 plum NULL 1 2
+
+statement ok
+INSERT INTO items (name, note) VALUES ('fig', 'new')
+
+statement ok
+UPDATE items SET qty = qty + 10 WHERE name = 'pear'
+
+query ITTIR rowsort
+SELECT id, name, note, qty, price FROM items
+----
+1 apple NULL 1 2
+2 pear NULL 11 2
+3 plum NULL 1 2
+4 fig new 1 2
+
+# Filters, aggregates and indexes work across old and new rows.
+query I
+SELECT SUM(qty) FROM items WHERE price = 2.0
+----
+14
+
+statement ok
+CREATE INDEX items_qty ON items (qty)
+
+query T rowsort
+SELECT name FROM items WHERE qty = 1
+----
+apple
+fig
+plum
+
+query T
+SELECT name FROM items WHERE note IS NULL AND name > 'b' ORDER BY name
+----
+pear
+plum
+
+# IF NOT EXISTS is a no-op for an existing column.
+statement ok
+ALTER TABLE items ADD COLUMN IF NOT EXISTS qty INTEGER
+
+statement error already exists
+ALTER TABLE items ADD COLUMN qty INTEGER
+
+statement error NOT NULL constraint failed
+ALTER TABLE items ADD COLUMN sku TEXT NOT NULL
+
+statement error PRIMARY KEY
+ALTER TABLE items ADD COLUMN k INTEGER PRIMARY KEY
+
+statement error must be a constant
+ALTER TABLE items ADD COLUMN bad INTEGER DEFAULT id
+
+# UNIQUE builds an index over existing rows: all NULL is fine, a shared
+# non-NULL default is not.
+statement ok
+ALTER TABLE items ADD COLUMN code TEXT UNIQUE
+
+statement error UNIQUE constraint failed
+INSERT INTO items (name, code) VALUES ('a', 'X'), ('b', 'X')
+
+statement error UNIQUE constraint failed
+ALTER TABLE items ADD COLUMN tag TEXT UNIQUE DEFAULT 't'
+
+query I
+SELECT COUNT(*) FROM items
+----
+4
+
+# A failed ALTER inside a transaction leaves the table usable.
+statement ok
+BEGIN
+
+statement error UNIQUE constraint failed
+ALTER TABLE items ADD COLUMN tag TEXT UNIQUE DEFAULT 't'
+
+statement ok
+ALTER TABLE items ADD COLUMN tag TEXT DEFAULT 't'
+
+statement ok
+ROLLBACK
+
+statement error column "tag"
+SELECT tag FROM items
+
+# RENAME COLUMN keeps data and indexes.
+statement ok
+ALTER TABLE items RENAME COLUMN qty TO quantity
+
+query TI
+SELECT name, quantity FROM items WHERE quantity > 5
+----
+pear 11
+
+statement error column "qty"
+SELECT qty FROM items
+
+statement error already exists
+ALTER TABLE items RENAME COLUMN note TO name
+
+# RENAME TO moves the table, its indexes and its rowid sequence.
+statement ok
+ALTER TABLE items RENAME TO products
+
+statement error items
+SELECT * FROM items
+
+statement ok
+INSERT INTO products (name) VALUES ('kiwi')
+
+query ITI
+SELECT id, name, quantity FROM products WHERE name = 'kiwi'
+----
+5 kiwi 1
+
+statement ok
+CREATE TABLE other (x INTEGER)
+
+statement error already exists
+ALTER TABLE products RENAME TO other
+
+statement error expected ADD COLUMN
+ALTER TABLE products DROP COLUMN note
