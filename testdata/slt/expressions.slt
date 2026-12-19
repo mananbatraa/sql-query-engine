@@ -1,0 +1,83 @@
+# Scalar expressions, three-valued logic and functions.
+
+query IIRIT
+SELECT 1 + 2 * 3, 7 / 2, 7.0 / 2, -7 % 3, 'a' || 'b' || 1
+----
+7 3 3.5 -1 ab1
+
+query BBB
+SELECT NULL = NULL IS NULL, 1 < 2, 'b' > 'a'
+----
+true true true
+
+query BBBB
+SELECT NULL AND FALSE, NULL OR TRUE, NOT FALSE, (NULL AND TRUE) IS NULL
+----
+false true true true
+
+query T
+SELECT CASE WHEN 1 > 2 THEN 'x' WHEN 2 > 1 THEN 'y' ELSE 'z' END
+----
+y
+
+query T
+SELECT CASE 3 WHEN 1 THEN 'one' WHEN 3 THEN 'three' END
+----
+three
+
+query T
+SELECT CASE 9 WHEN 1 THEN 'one' END
+----
+NULL
+
+query BBBB
+SELECT 3 IN (1, 2, 3), 4 NOT IN (1, 2), 5 IN (1, NULL), 2 BETWEEN 1 AND 3
+----
+true true NULL true
+
+query BBBB
+SELECT 'hello' LIKE 'h%o', 'hello' LIKE 'h_llo', 'hello' NOT LIKE '%z%', 'HELLO' LIKE 'h%'
+----
+true true true false
+
+query ITTIT
+SELECT ABS(-4), LOWER('AbC'), UPPER('abc'), LENGTH('héllo'), TRIM('  x  ')
+----
+4 abc ABC 5 x
+
+query TTIR
+SELECT SUBSTR('database', 1, 4), REPLACE('a-b-c', '-', '+'), COALESCE(NULL, NULL, 3), ROUND(2.567, 2)
+----
+data a+b+c 3 2.57
+
+query IRTB
+SELECT CAST('42' AS INTEGER), CAST(3 AS REAL), CAST(12 AS TEXT), CAST('true' AS BOOLEAN)
+----
+42 3 12 true
+
+query TTT
+SELECT TYPEOF(1), TYPEOF(1.5), TYPEOF(NULL)
+----
+integer real null
+
+query B
+SELECT NULLIF(5, 5) IS NULL
+----
+true
+
+statement error division by zero
+SELECT 1 / 0
+
+statement error integer out of range
+SELECT 9223372036854775807 + 1
+
+statement error cannot convert
+SELECT CAST('abc' AS INTEGER)
+
+statement error unknown function
+SELECT NOPE(1)
+
+query T
+SELECT ''
+----
+(empty)

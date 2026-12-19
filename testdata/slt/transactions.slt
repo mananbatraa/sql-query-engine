@@ -1,0 +1,139 @@
+# BEGIN / COMMIT / ROLLBACK and statement-level atomicity.
+
+statement ok
+CREATE TABLE acct (id INTEGER PRIMARY KEY, owner TEXT UNIQUE, balance INTEGER NOT NULL)
+
+statement ok
+INSERT INTO acct VALUES (1, 'a', 100), (2, 'b', 50)
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE acct SET balance = balance - 30 WHERE id = 1
+
+statement ok
+UPDATE acct SET balance = balance + 30 WHERE id = 2
+
+query II rowsort
+SELECT id, balance FROM acct
+----
+1 70
+2 80
+
+statement ok
+ROLLBACK
+
+query II rowsort
+SELECT id, balance FROM acct
+----
+1 100
+2 50
+
+statement ok
+BEGIN TRANSACTION
+
+statement ok
+INSERT INTO acct VALUES (3, 'c', 10)
+
+# A failing multi-row statement inside a transaction is undone as a whole,
+# but the transaction stays open with its earlier work.
+statement error UNIQUE constraint failed
+INSERT INTO acct VALUES (4, 'd', 1), (5, 'a', 1)
+
+query IT rowsort
+SELECT id, owner FROM acct
+----
+1 a
+2 b
+3 c
+
+statement ok
+COMMIT
+
+query I
+SELECT COUNT(*) FROM acct
+----
+3
+
+statement error no transaction is in progress
+COMMIT
+
+statement ok
+BEGIN
+
+statement error already in progress
+BEGIN
+
+statement ok
+ROLLBACK
+
+# DDL is transactional too.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE tmp (x INTEGER)
+
+statement ok
+INSERT INTO tmp VALUES (1)
+
+statement ok
+DROP TABLE acct
+
+statement ok
+ROLLBACK
+
+statement error does not exist
+SELECT * FROM tmp
+
+query I
+SELECT COUNT(*) FROM acct
+----
+3
+
+# A failed DDL statement inside a transaction leaves the catalog consistent.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE t2 (a INTEGER)
+
+statement error already exists
+CREATE TABLE t2 (a INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (7)
+
+statement ok
+COMMIT
+
+query I
+SELECT a FROM t2
+----
+7
+
+# Rowids stay unique after a rolled back insert.
+statement ok
+CREATE TABLE seq (v TEXT)
+
+statement ok
+INSERT INTO seq VALUES ('a')
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO seq VALUES ('b')
+
+statement ok
+ROLLBACK
+
+statement ok
+INSERT INTO seq VALUES ('c')
+
+query IT rowsort
+SELECT rowid, v FROM seq
+----
+1 a
+2 c

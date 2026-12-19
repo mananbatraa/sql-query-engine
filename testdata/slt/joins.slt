@@ -1,0 +1,114 @@
+# Inner, left and cross joins, multi-way joins, join orders.
+
+statement ok
+CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, city TEXT)
+
+statement ok
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, amount REAL, status TEXT)
+
+statement ok
+CREATE TABLE items (order_id INTEGER, sku TEXT, qty INTEGER)
+
+statement ok
+CREATE INDEX orders_customer ON orders (customer_id)
+
+statement ok
+INSERT INTO customers VALUES (1, 'ann', 'paris'), (2, 'ben', 'rome'), (3, 'cy', 'paris'), (4, 'dee', NULL)
+
+statement ok
+INSERT INTO orders VALUES (10, 1, 50.0, 'paid'), (11, 1, 20.5, 'open'), (12, 2, 99.0, 'paid'), (13, NULL, 5.0, 'open')
+
+statement ok
+INSERT INTO items VALUES (10, 'apple', 2), (10, 'pear', 1), (12, 'fig', 7), (99, 'ghost', 1)
+
+query TIR rowsort
+SELECT c.name, o.id, o.amount FROM customers c JOIN orders o ON o.customer_id = c.id
+----
+ann 10 50
+ann 11 20.5
+ben 12 99
+
+query TI rowsort
+SELECT c.name, o.id FROM customers AS c LEFT JOIN orders AS o ON o.customer_id = c.id
+----
+ann 10
+ann 11
+ben 12
+cy NULL
+dee NULL
+
+query TI rowsort
+SELECT c.name, o.id FROM customers c LEFT JOIN orders o ON o.customer_id = c.id AND o.status = 'paid'
+----
+ann 10
+ben 12
+cy NULL
+dee NULL
+
+# WHERE after a LEFT JOIN filters the joined result (anti-join pattern).
+query T rowsort
+SELECT c.name FROM customers c LEFT JOIN orders o ON o.customer_id = c.id WHERE o.id IS NULL
+----
+cy
+dee
+
+query TTI rowsort
+SELECT c.name, i.sku, i.qty FROM customers c, orders o, items i WHERE o.customer_id = c.id AND i.order_id = o.id
+----
+ann apple 2
+ann pear 1
+ben fig 7
+
+query TTI rowsort
+SELECT c.name, i.sku, i.qty FROM items i JOIN orders o ON i.order_id = o.id JOIN customers c ON c.id = o.customer_id WHERE c.city = 'paris'
+----
+ann apple 2
+ann pear 1
+
+query I
+SELECT COUNT(*) FROM customers CROSS JOIN orders
+----
+16
+
+# Self join with aliases.
+query TT rowsort
+SELECT a.name, b.name FROM customers a JOIN customers b ON a.city = b.city AND a.id < b.id
+----
+ann cy
+
+# Join on a non-equality condition falls back to nested loops.
+query II rowsort
+SELECT o1.id, o2.id FROM orders o1 JOIN orders o2 ON o1.amount > o2.amount * 4
+----
+10 13
+11 13
+12 11
+12 13
+
+# Rows with NULL join keys never match.
+query I
+SELECT COUNT(*) FROM orders o JOIN customers c ON o.customer_id = c.id
+----
+3
+
+# Left join chain where the right side is itself joined.
+query TIT rowsort
+SELECT c.name, o.id, i.sku FROM customers c LEFT JOIN orders o ON o.customer_id = c.id LEFT JOIN items i ON i.order_id = o.id
+----
+ann 10 apple
+ann 10 pear
+ann 11 NULL
+ben 12 fig
+cy NULL NULL
+dee NULL NULL
+
+statement error ambiguous
+SELECT id FROM customers c JOIN orders o ON o.customer_id = c.id
+
+statement error specified more than once
+SELECT * FROM customers c JOIN orders c ON c.id = c.id
+
+query ITTI
+SELECT c.*, o.id FROM customers c JOIN orders o ON o.customer_id = c.id ORDER BY o.id LIMIT 1
+----
+1 ann paris 10

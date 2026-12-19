@@ -1,0 +1,206 @@
+# Index maintenance and index-driven access paths must return the same
+# answers as full scans.
+
+statement ok
+CREATE TABLE p (id INTEGER PRIMARY KEY, cat TEXT, price INTEGER, score REAL)
+
+statement ok
+CREATE INDEX p_cat_price ON p (cat, price)
+
+statement ok
+CREATE INDEX p_price ON p (price)
+
+statement ok
+INSERT INTO p (cat, price, score) VALUES
+  ('a', 10, 1.0), ('a', 20, 2.0), ('a', 30, NULL), ('b', 10, 4.0),
+  ('b', NULL, 5.0), ('c', 25, 6.0), (NULL, 15, 7.0), ('a', 20, 8.0)
+
+query I rowsort
+SELECT id FROM p WHERE cat = 'a'
+----
+1
+2
+3
+8
+
+query I rowsort
+SELECT id FROM p WHERE cat = 'a' AND price = 20
+----
+2
+8
+
+query I rowsort
+SELECT id FROM p WHERE cat = 'a' AND price > 10 AND price < 30
+----
+2
+8
+
+query I rowsort
+SELECT id FROM p WHERE price >= 20
+----
+2
+3
+6
+8
+
+query I rowsort
+SELECT id FROM p WHERE price < 15
+----
+1
+4
+
+query I rowsort
+SELECT id FROM p WHERE price BETWEEN 15 AND 25
+----
+2
+6
+7
+8
+
+# REAL constants probe an INTEGER index correctly.
+query I rowsort
+SELECT id FROM p WHERE price > 24.5
+----
+3
+6
+
+query I
+SELECT COUNT(*) FROM p WHERE price = 20.0
+----
+2
+
+query I
+SELECT COUNT(*) FROM p WHERE price = 20.5
+----
+0
+
+# rowid / INTEGER PRIMARY KEY lookups and ranges.
+query I rowsort
+SELECT id FROM p WHERE id > 6
+----
+7
+8
+
+query I rowsort
+SELECT id FROM p WHERE id >= 2.5 AND id <= 4
+----
+3
+4
+
+query I
+SELECT id FROM p WHERE id = 3
+----
+3
+
+query I
+SELECT COUNT(*) FROM p WHERE id = 3.5
+----
+0
+
+# NULL never equals anything, including through an index.
+query I
+SELECT COUNT(*) FROM p WHERE price = NULL
+----
+0
+
+query I
+SELECT id FROM p WHERE price IS NULL
+----
+5
+
+# Updates move index entries.
+statement ok
+UPDATE p SET price = 99 WHERE id = 1
+
+query I rowsort
+SELECT id FROM p WHERE price = 10
+----
+4
+
+query I
+SELECT id FROM p WHERE price = 99
+----
+1
+
+statement ok
+DELETE FROM p WHERE cat = 'a' AND price = 20
+
+query I rowsort
+SELECT id FROM p WHERE cat = 'a'
+----
+1
+3
+
+# Unique index creation validates existing rows.
+statement ok
+INSERT INTO p (cat, price) VALUES ('z', 25)
+
+statement error UNIQUE constraint failed
+CREATE UNIQUE INDEX p_price_u ON p (price)
+
+statement ok
+CREATE UNIQUE INDEX p_score_u ON p (score)
+
+statement error UNIQUE constraint failed: p.score
+INSERT INTO p (cat, score) VALUES ('q', 4.0)
+
+# Multiple NULLs are allowed in a unique index.
+statement ok
+INSERT INTO p (cat, score) VALUES ('q', NULL), ('r', NULL)
+
+statement ok
+DROP INDEX p_score_u
+
+statement ok
+INSERT INTO p (cat, score) VALUES ('s', 4.0)
+
+statement error does not exist
+DROP INDEX p_score_u
+
+statement ok
+DROP INDEX IF EXISTS p_score_u
+
+# Composite primary key uses an implicit unique index.
+statement ok
+CREATE TABLE pairs (a TEXT, b INTEGER, v TEXT, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO pairs VALUES ('x', 1, 'one'), ('x', 2, 'two'), ('y', 1, 'three')
+
+statement error PRIMARY KEY constraint failed: pairs.a, pairs.b
+INSERT INTO pairs VALUES ('x', 1, 'dup')
+
+statement error NOT NULL constraint failed: pairs.b
+INSERT INTO pairs VALUES ('z', NULL, 'nul')
+
+statement error cannot drop index pairs_pkey
+DROP INDEX pairs_pkey
+
+query T
+SELECT v FROM pairs WHERE a = 'x' AND b = 2
+----
+two
+
+# Text keys with tricky bytes and ordering.
+statement ok
+CREATE TABLE words (w TEXT)
+
+statement ok
+CREATE INDEX words_w ON words (w)
+
+statement ok
+INSERT INTO words VALUES ('b'), ('a'), ('ab'), (''), ('a b'), ('B')
+
+query T
+SELECT w FROM words WHERE w >= 'a' ORDER BY w
+----
+a
+a b
+ab
+b
+
+query T
+SELECT w FROM words WHERE w < 'a' ORDER BY w
+----
+(empty)
+B
