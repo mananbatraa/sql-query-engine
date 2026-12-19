@@ -18,12 +18,22 @@ type Query struct {
 }
 
 // rel is one input of a join region: either a base table whose access path
-// is chosen once its filters are known, or an already planned subtree (a LEFT
-// JOIN, which is not reordered).
+// is chosen once its filters are known, or a LEFT JOIN, which is planned as a
+// unit (it is not reordered with its neighbours) once the filters that can be
+// pushed into its preserved side are known.
 type rel struct {
 	access *TableAccess
-	node   Node
+	lj     *leftJoin
 	cols   map[ColID]bool
+}
+
+// leftJoin is a deferred LEFT JOIN: its inputs and conditions, planned when
+// the enclosing region knows which WHERE conjuncts apply to it.
+type leftJoin struct {
+	lrels, rrels   []*rel
+	lconds, rconds []Expr
+	joinConds      []Expr
+	leftCols       map[ColID]bool
 }
 
 func newBaseRel(acc TableAccess) *rel {
@@ -34,12 +44,34 @@ func newBaseRel(acc TableAccess) *rel {
 	return r
 }
 
-func newNodeRel(n Node) *rel {
-	r := &rel{node: n, cols: map[ColID]bool{}}
-	for _, c := range n.Columns() {
+func newLeftJoinRel(lj *leftJoin, rightCols map[ColID]bool) *rel {
+	r := &rel{lj: lj, cols: map[ColID]bool{}}
+	for c := range lj.leftCols {
+		r.cols[c] = true
+	}
+	for c := range rightCols {
 		r.cols[c] = true
 	}
 	return r
+}
+
+// planLeftJoin plans a deferred LEFT JOIN. pushed are WHERE conjuncts over
+// the preserved (left) side only: filtering the left input first is
+// equivalent, because a left row that fails them would be discarded with all
+// its padded or matched output rows anyway.
+func (p *Planner) planLeftJoin(lj *leftJoin, pushed []Expr) (Node, error) {
+	left, err := p.planRegion(lj.lrels, append(slices.Clone(lj.lconds), pushed...))
+	if err != nil {
+		return nil, err
+	}
+	if len(lj.rrels) == 1 && lj.rrels[0].access != nil {
+		return p.joinWithBase(sql.JoinLeft, left, lj.rrels[0], lj.rconds, lj.joinConds), nil
+	}
+	right, err := p.planRegion(lj.rrels, lj.rconds)
+	if err != nil {
+		return nil, err
+	}
+	return p.bestJoin(sql.JoinLeft, left, right, lj.joinConds), nil
 }
 
 // PlanSelect plans a SELECT statement.
@@ -401,9 +433,11 @@ func (p *Planner) flatten(te sql.TableExpr) ([]*rel, []Expr, *scope, error) {
 			conds := append(append(lconds, rconds...), on...)
 			return append(lrels, rrels...), conds, sc, nil
 		}
-		left, err := p.planRegion(lrels, lconds)
-		if err != nil {
-			return nil, nil, nil, err
+		leftCols := map[ColID]bool{}
+		for _, r := range lrels {
+			for c := range r.cols {
+				leftCols[c] = true
+			}
 		}
 		rightCols := map[ColID]bool{}
 		for _, r := range rrels {
@@ -421,19 +455,8 @@ func (p *Planner) flatten(te sql.TableExpr) ([]*rel, []Expr, *scope, error) {
 				joinConds = append(joinConds, c)
 			}
 		}
-		var node Node
-		if len(rrels) == 1 && rrels[0].access != nil {
-			node = p.joinWithBase(sql.JoinLeft, left, rrels[0], rconds, joinConds)
-		} else {
-			var right Node
-			if right, err = p.planRegion(rrels, rconds); err == nil {
-				node = p.bestJoin(sql.JoinLeft, left, right, joinConds)
-			}
-		}
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return []*rel{newNodeRel(node)}, nil, sc, nil
+		lj := &leftJoin{lrels: lrels, rrels: rrels, lconds: lconds, rconds: rconds, joinConds: joinConds, leftCols: leftCols}
+		return []*rel{newLeftJoinRel(lj, rightCols)}, nil, sc, nil
 	}
 	return nil, nil, nil, fmt.Errorf("unsupported FROM item %T", te)
 }
@@ -506,9 +529,21 @@ func (p *Planner) planRegion(rels []*rel, conds []Expr) (Node, error) {
 	for i, r := range rels {
 		if r.access != nil {
 			planned[i] = p.accessPath(*r.access, single[i])
-		} else {
-			planned[i] = p.filter(r.node, single[i])
+			continue
 		}
+		var pushed, above []Expr
+		for _, c := range single[i] {
+			if subset(ColumnsUsed(c), r.lj.leftCols) {
+				pushed = append(pushed, c)
+			} else {
+				above = append(above, c)
+			}
+		}
+		node, err := p.planLeftJoin(r.lj, pushed)
+		if err != nil {
+			return nil, err
+		}
+		planned[i] = p.filter(node, above)
 	}
 	if n == 1 {
 		return p.filter(planned[0], constant), nil

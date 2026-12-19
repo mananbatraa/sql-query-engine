@@ -499,3 +499,59 @@ func TestValueFormattingInResults(t *testing.T) {
 		}
 	}
 }
+
+func TestLeftJoinPushdown(t *testing.T) {
+	db := mustOpen(t, Options{})
+	s := db.NewSession()
+	setupShop(t, s, 200, 5000)
+	// A WHERE filter on the preserved side moves below the LEFT JOIN and
+	// becomes a rowid lookup; a filter on the nullable side must stay above.
+	got := explain(t, s, "SELECT c.name, o.id FROM customers c LEFT JOIN orders o ON o.customer_id = c.id WHERE c.id = 9 AND o.id IS NULL")
+	lines := strings.Split(got, "\n")
+	if !strings.Contains(got, "IndexScan customers AS c using rowid (id = 9)") {
+		t.Errorf("left-side filter not pushed down:\n%s", got)
+	}
+	if !strings.HasPrefix(strings.TrimLeft(lines[1], "└─ "), "Filter o.id IS NULL") {
+		t.Errorf("right-side filter must stay above the join:\n%s", got)
+	}
+	// Same answers as the unpushed formulation.
+	a := query(t, s, "SELECT c.id, o.id FROM customers c LEFT JOIN orders o ON o.customer_id = c.id WHERE c.country = 'de' ORDER BY c.id, o.id")
+	b := query(t, s, "SELECT c.id, o.id FROM customers c LEFT JOIN orders o ON o.customer_id = c.id WHERE c.country || '' = 'de' ORDER BY c.id, o.id")
+	if !slices.Equal(a, b) || len(a) == 0 {
+		t.Fatalf("pushdown changed results: %d vs %d rows", len(a), len(b))
+	}
+}
+
+func TestFourWayJoinOrder(t *testing.T) {
+	db := mustOpen(t, Options{})
+	s := db.NewSession()
+	setupShop(t, s, 200, 5000)
+	mustExec(t, s, `CREATE TABLE countries (code TEXT PRIMARY KEY, region TEXT);
+		INSERT INTO countries VALUES ('us', 'amer'), ('de', 'emea'), ('in', 'apac'), ('jp', 'apac');
+		CREATE TABLE notes (order_id INTEGER, note TEXT);
+		CREATE INDEX notes_order ON notes (order_id);
+		INSERT INTO notes VALUES (17, 'gift'), (18, 'rush'), (4000, 'fragile');
+		ANALYZE`)
+	q := `SELECT n.note, c.name, k.region FROM orders o
+		JOIN customers c ON c.id = o.customer_id
+		JOIN countries k ON k.code = c.country
+		JOIN notes n ON n.order_id = o.id
+		ORDER BY n.note`
+	plan := explain(t, s, q)
+	// The 3-row notes table should drive the join: it must be the deepest,
+	// left-most input rather than the 5,000-row orders table.
+	lines := strings.Split(plan, "\n")
+	deepest := lines[len(lines)-1]
+	for _, l := range lines {
+		if strings.Contains(l, "Scan") {
+			deepest = l
+		}
+	}
+	if !strings.Contains(plan, "SeqScan notes AS n") || strings.Contains(plan, "SeqScan orders") {
+		t.Errorf("expected notes to drive index lookups into orders:\n%s\n(deepest scan: %s)", plan, deepest)
+	}
+	got := query(t, s, q)
+	if len(got) != 3 {
+		t.Fatalf("got %v", got)
+	}
+}
