@@ -37,6 +37,19 @@ type CreateTable struct {
 	PrimaryKey  []string // table-level PRIMARY KEY (a, b)
 }
 
+// AlterTable is ALTER TABLE with exactly one action: ADD COLUMN,
+// RENAME COLUMN or RENAME TO.
+type AlterTable struct {
+	Name string
+	// AddColumn is set for ADD [COLUMN] [IF NOT EXISTS] <column definition>.
+	AddColumn   *ColumnDef
+	IfNotExists bool
+	// RenameColumn and NewName are set for RENAME [COLUMN] a TO b.
+	RenameColumn string
+	// NewName is the new table name (RENAME TO) or column name (RENAME COLUMN).
+	NewName string
+}
+
 // DropTable is DROP TABLE.
 type DropTable struct {
 	Name     string
@@ -267,6 +280,7 @@ type (
 
 func (*CreateTable) stmt() {}
 func (*DropTable) stmt()   {}
+func (*AlterTable) stmt()  {}
 func (*CreateIndex) stmt() {}
 func (*DropIndex) stmt()   {}
 func (*Insert) stmt()      {}
@@ -345,24 +359,46 @@ func (s *CreateTable) String() string {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		b.WriteString(QuoteIdent(c.Name) + " " + c.Type.String())
-		if c.PrimaryKey {
-			b.WriteString(" PRIMARY KEY")
-		}
-		if c.NotNull {
-			b.WriteString(" NOT NULL")
-		}
-		if c.Unique {
-			b.WriteString(" UNIQUE")
-		}
-		if c.Default != nil {
-			b.WriteString(" DEFAULT " + c.Default.String())
-		}
+		writeColumnDef(&b, c)
 	}
 	if len(s.PrimaryKey) > 0 {
 		b.WriteString(", PRIMARY KEY (" + joinIdents(s.PrimaryKey) + ")")
 	}
 	b.WriteString(")")
+	return b.String()
+}
+
+func writeColumnDef(b *strings.Builder, c ColumnDef) {
+	b.WriteString(QuoteIdent(c.Name) + " " + c.Type.String())
+	if c.PrimaryKey {
+		b.WriteString(" PRIMARY KEY")
+	}
+	if c.NotNull {
+		b.WriteString(" NOT NULL")
+	}
+	if c.Unique {
+		b.WriteString(" UNIQUE")
+	}
+	if c.Default != nil {
+		b.WriteString(" DEFAULT " + c.Default.String())
+	}
+}
+
+func (s *AlterTable) String() string {
+	var b strings.Builder
+	b.WriteString("ALTER TABLE " + QuoteIdent(s.Name) + " ")
+	switch {
+	case s.AddColumn != nil:
+		b.WriteString("ADD COLUMN ")
+		if s.IfNotExists {
+			b.WriteString("IF NOT EXISTS ")
+		}
+		writeColumnDef(&b, *s.AddColumn)
+	case s.RenameColumn != "":
+		b.WriteString("RENAME COLUMN " + QuoteIdent(s.RenameColumn) + " TO " + QuoteIdent(s.NewName))
+	default:
+		b.WriteString("RENAME TO " + QuoteIdent(s.NewName))
+	}
 	return b.String()
 }
 

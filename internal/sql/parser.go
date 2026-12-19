@@ -191,7 +191,10 @@ func (p *parser) ident() (string, error) {
 }
 
 // nonReserved keywords may also be used as table and column names.
-var nonReserved = map[string]bool{"KEY": true, "TRANSACTION": true, "WORK": true, "ANALYZE": true}
+var nonReserved = map[string]bool{
+	"KEY": true, "TRANSACTION": true, "WORK": true, "ANALYZE": true,
+	"ADD": true, "COLUMN": true, "RENAME": true, "TO": true,
+}
 
 func (p *parser) identList() ([]string, error) {
 	if err := p.expectOp("("); err != nil {
@@ -229,6 +232,8 @@ func (p *parser) statement() (Statement, error) {
 		return p.create()
 	case "DROP":
 		return p.drop()
+	case "ALTER":
+		return p.alter()
 	case "BEGIN":
 		p.next()
 		_ = p.acceptKeyword("TRANSACTION") || p.acceptKeyword("WORK")
@@ -369,6 +374,46 @@ func (p *parser) createIndex(unique bool) (Statement, error) {
 		return nil, err
 	}
 	return ci, nil
+}
+
+func (p *parser) alter() (Statement, error) {
+	p.next() // ALTER
+	if err := p.expectKeyword("TABLE"); err != nil {
+		return nil, err
+	}
+	at := &AlterTable{}
+	var err error
+	if at.Name, err = p.ident(); err != nil {
+		return nil, err
+	}
+	switch {
+	case p.acceptKeyword("ADD"):
+		_ = p.acceptKeyword("COLUMN")
+		at.IfNotExists = p.acceptKeyword("IF", "NOT", "EXISTS")
+		col, err := p.columnDef()
+		if err != nil {
+			return nil, err
+		}
+		at.AddColumn = &col
+	case p.acceptKeyword("RENAME", "TO"):
+		if at.NewName, err = p.ident(); err != nil {
+			return nil, err
+		}
+	case p.acceptKeyword("RENAME"):
+		_ = p.acceptKeyword("COLUMN")
+		if at.RenameColumn, err = p.ident(); err != nil {
+			return nil, err
+		}
+		if err := p.expectKeyword("TO"); err != nil {
+			return nil, err
+		}
+		if at.NewName, err = p.ident(); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, p.errorf("expected ADD COLUMN, RENAME COLUMN or RENAME TO after ALTER TABLE %s", at.Name)
+	}
+	return at, nil
 }
 
 func (p *parser) drop() (Statement, error) {
