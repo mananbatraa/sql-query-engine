@@ -144,6 +144,10 @@ func Compile(e Expr, layout Layout) (Evaluator, error) {
 		}, nil
 	case *Case:
 		return compileCase(e, layout)
+	case *OuterRef:
+		return compileOuterRef(e), nil
+	case *Subquery:
+		return compileSubquery(e, layout)
 	case *Cast:
 		x, err := Compile(e.X, layout)
 		if err != nil {

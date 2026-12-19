@@ -136,8 +136,12 @@ func (e *AggCall) String() string {
 }
 
 func paren(e Expr) string {
-	switch e.(type) {
-	case *ColRef, *Const, *Func, *AggCall, *Cast, *Case:
+	switch x := e.(type) {
+	case *Subquery:
+		if x.Kind != SubIn {
+			return e.String()
+		}
+	case *ColRef, *Const, *Func, *AggCall, *Cast, *Case, *OuterRef:
 		return e.String()
 	}
 	return "(" + e.String() + ")"
@@ -184,6 +188,11 @@ func Children(e Expr) []Expr {
 		if e.Arg != nil {
 			return []Expr{e.Arg}
 		}
+	case *Subquery:
+		if e.X != nil {
+			return append([]Expr{e.X}, e.Corr...)
+		}
+		return e.Corr
 	}
 	return nil
 }
@@ -210,7 +219,9 @@ func ColumnsUsed(e Expr) map[ColID]bool {
 	return out
 }
 
-// IsConstant reports whether e reads no columns and calls no aggregates.
+// IsConstant reports whether e reads no columns of the current row and
+// calls no aggregates. A constant expression may still need run time to
+// evaluate (outer references, subqueries); see Foldable.
 func IsConstant(e Expr) bool {
 	constant := true
 	Walk(e, func(x Expr) {
@@ -244,4 +255,17 @@ func AndAll(es []Expr) Expr {
 		}
 	}
 	return out
+}
+
+// Foldable reports whether e can be evaluated at plan time: it is constant
+// and reads neither outer references nor subqueries.
+func Foldable(e Expr) bool {
+	foldable := true
+	Walk(e, func(x Expr) {
+		switch x.(type) {
+		case *ColRef, *AggCall, *OuterRef, *Subquery:
+			foldable = false
+		}
+	})
+	return foldable
 }

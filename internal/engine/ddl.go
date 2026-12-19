@@ -8,6 +8,7 @@ import (
 	"github.com/mananbatraa/sql-query-engine/internal/btree"
 	"github.com/mananbatraa/sql-query-engine/internal/catalog"
 	"github.com/mananbatraa/sql-query-engine/internal/exec"
+	"github.com/mananbatraa/sql-query-engine/internal/plan"
 	"github.com/mananbatraa/sql-query-engine/internal/sql"
 	"github.com/mananbatraa/sql-query-engine/internal/storage"
 	"github.com/mananbatraa/sql-query-engine/internal/types"
@@ -61,7 +62,7 @@ func (s *Session) createTable(t *txn, st *sql.CreateTable) (*Result, error) {
 		return nil, fmt.Errorf("table %s %w", st.Name, catalog.ErrExists)
 	}
 	tbl := &catalog.Table{Name: st.Name, RowIDCol: -1}
-	p := s.planner(t)
+	p := plan.New(t.cat, nil)
 	var pk []int
 	var uniques [][]int
 	for i, c := range st.Columns {
@@ -70,6 +71,9 @@ func (s *Session) createTable(t *txn, st *sql.CreateTable) (*Result, error) {
 		}
 		col := catalog.Column{Name: c.Name, Type: c.Type, NotNull: c.NotNull}
 		if c.Default != nil {
+			if hasSubquery(c.Default) {
+				return nil, fmt.Errorf("DEFAULT for %s cannot contain a subquery", c.Name)
+			}
 			v, err := p.EvalConst(c.Default)
 			if err != nil {
 				return nil, fmt.Errorf("DEFAULT for %s must be a constant: %w", c.Name, err)
@@ -248,4 +252,15 @@ func collectStats(ctx context.Context, tx *storage.Tx, tbl *catalog.Table) (*cat
 	// Leaves are on average ~70% full after random inserts.
 	st.Pages = max(1, bytes*10/7/storage.PageSize)
 	return st, nil
+}
+
+func hasSubquery(e sql.Expr) bool {
+	found := false
+	sql.WalkExpr(e, func(x sql.Expr) {
+		switch x.(type) {
+		case *sql.Subquery, *sql.Exists, *sql.InSubquery:
+			found = true
+		}
+	})
+	return found
 }

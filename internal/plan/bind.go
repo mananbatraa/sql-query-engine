@@ -20,6 +20,13 @@ type Planner struct {
 	Cat   *catalog.Catalog
 	Stats StatsSource
 
+	// Subplans lists every subquery planned as a SubPlan, outermost first;
+	// the executor attaches runners to them.
+	Subplans []*SubPlan
+	// OnSubplan, if set, is called for each SubPlan once it is planned (the
+	// engine attaches the executor's runner here).
+	OnSubplan func(*SubPlan)
+
 	next   ColID
 	origin map[ColID]colOrigin
 }
@@ -50,11 +57,27 @@ type scopeCol struct {
 	hidden bool // rowid: resolvable by name but not part of *
 }
 
-type scope struct{ cols []scopeCol }
+// scope is the set of columns a name can resolve to. A scope inside a
+// subquery also sees the enclosing query's columns: through corr, as
+// correlated parameters (the subquery is planned separately and re-run with
+// the outer values), or through direct, as plain column references (the
+// subquery's tables are being joined into the outer query, as for a
+// decorrelated EXISTS).
+type scope struct {
+	cols   []scopeCol
+	corr   *corrCtx
+	direct *scope
+}
 
 func (s *scope) add(o *scope) *scope {
-	return &scope{cols: append(append([]scopeCol(nil), s.cols...), o.cols...)}
+	return &scope{cols: append(append([]scopeCol(nil), s.cols...), o.cols...), corr: s.corr, direct: s.direct}
 }
+
+// errNotFound marks a name that is not in this scope (as opposed to an
+// ambiguous one), so the enclosing scope may be tried.
+type errNotFound struct{ msg string }
+
+func (e *errNotFound) Error() string { return e.msg }
 
 func (s *scope) resolve(table, name string) (*scopeCol, error) {
 	var found, hidden *scopeCol
@@ -81,12 +104,12 @@ func (s *scope) resolve(table, name string) (*scopeCol, error) {
 		if table != "" {
 			for _, c := range s.cols {
 				if c.table == table {
-					return nil, fmt.Errorf("column %s.%s does not exist", table, name)
+					return nil, &errNotFound{fmt.Sprintf("column %s.%s does not exist", table, name)}
 				}
 			}
-			return nil, fmt.Errorf("missing FROM-clause entry for table %q", table)
+			return nil, &errNotFound{fmt.Sprintf("missing FROM-clause entry for table %q", table)}
 		}
-		return nil, fmt.Errorf("column %q does not exist", name)
+		return nil, &errNotFound{fmt.Sprintf("column %q does not exist", name)}
 	}
 	return found, nil
 }
@@ -139,15 +162,17 @@ func (p *Planner) bind(sc *scope, e sql.Expr, allowAgg bool) (Expr, error) {
 	case *sql.Literal:
 		return &Const{e.Value}, nil
 	case *sql.ColumnRef:
-		c, err := sc.resolve(e.Table, e.Column)
+		return p.lookup(sc, e)
+	case *sql.Subquery:
+		return p.bindSubquery(sc, SubScalar, nil, e.Select, false)
+	case *sql.Exists:
+		return p.bindSubquery(sc, SubExists, nil, e.Select, false)
+	case *sql.InSubquery:
+		x, err := p.bind(sc, e.X, allowAgg)
 		if err != nil {
 			return nil, err
 		}
-		name := e.Column
-		if e.Table != "" {
-			name = e.Table + "." + e.Column
-		}
-		return &ColRef{ID: c.id, Name: name}, nil
+		return p.bindSubquery(sc, SubIn, x, e.Select, e.Not)
 	case *sql.Unary:
 		x, err := p.bind(sc, e.X, allowAgg)
 		if err != nil {
@@ -342,6 +367,12 @@ func mapChildren(e Expr, f func(Expr) (Expr, error)) (Expr, error) {
 			f.Args = append(f.Args, m(a))
 		}
 		out = f
+	case *Subquery:
+		sq := &Subquery{Kind: e.Kind, X: m(e.X), Not: e.Not, Plan: e.Plan}
+		for _, c := range e.Corr {
+			sq.Corr = append(sq.Corr, m(c))
+		}
+		out = sq
 	default:
 		out = e
 	}

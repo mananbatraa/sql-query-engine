@@ -16,11 +16,64 @@ func concatRows(l, r types.Row) types.Row {
 
 func nullRow(n int) types.Row { return make(types.Row, n) }
 
+// joinMode is how a join emits rows for a left row.
+type joinMode uint8
+
+const (
+	modeInner joinMode = iota // every matching pair
+	modeLeft                  // every matching pair, or the left row padded with NULLs
+	modeSemi                  // the left row once, if anything matches
+	modeAnti                  // the left row, if nothing matches
+)
+
+func modeOf(k sql.JoinKind) joinMode {
+	switch k {
+	case sql.JoinLeft:
+		return modeLeft
+	case sql.JoinSemi:
+		return modeSemi
+	case sql.JoinAnti:
+		return modeAnti
+	}
+	return modeInner
+}
+
+// joinedLayout is the layout of a left row concatenated with a right row,
+// which join conditions are evaluated on (also for semi and anti joins,
+// whose output is the left row alone).
+func joinedLayout(left, right []plan.ColID) plan.Layout {
+	return plan.LayoutOf(append(append([]plan.ColID{}, left...), right...))
+}
+
+// onMatch decides what a join does when the current left row l has a
+// matching pair out: emit (row to return, or nil) and whether to stop
+// scanning matches for l.
+func onMatch(mode joinMode, l, out types.Row) (emit types.Row, done bool) {
+	switch mode {
+	case modeSemi:
+		return l, true
+	case modeAnti:
+		return nil, true
+	}
+	return out, false
+}
+
+// onExhausted is what a join emits for left row l after its last match.
+func onExhausted(mode joinMode, l types.Row, matched bool, rightWidth int) types.Row {
+	switch {
+	case mode == modeLeft && !matched:
+		return concatRows(l, nullRow(rightWidth))
+	case mode == modeAnti && !matched:
+		return l
+	}
+	return nil
+}
+
 // nlJoin is a nested-loop join over a materialized right input.
 type nlJoin struct {
 	left, right Iterator
 	cond        plan.Evaluator
-	leftJoin    bool
+	mode        joinMode
 	rightWidth  int
 
 	rightRows []types.Row
@@ -56,13 +109,22 @@ func (j *nlJoin) Next() (types.Row, error) {
 			}
 			if ok {
 				j.matched = true
-				return out, nil
+				emit, done := onMatch(j.mode, j.cur, out)
+				if done {
+					j.ri = len(j.rightRows)
+				}
+				if emit != nil {
+					if done {
+						j.cur = nil
+					}
+					return emit, nil
+				}
 			}
 		}
 		l := j.cur
 		j.cur = nil
-		if j.leftJoin && !j.matched {
-			return concatRows(l, nullRow(j.rightWidth)), nil
+		if r := onExhausted(j.mode, l, j.matched, j.rightWidth); r != nil {
+			return r, nil
 		}
 	}
 }
@@ -75,7 +137,7 @@ type hashJoin struct {
 	left, right         Iterator
 	leftKeys, rightKeys []plan.Evaluator
 	residual            plan.Evaluator
-	leftJoin            bool
+	mode                joinMode
 	rightWidth          int
 
 	table   map[string][]types.Row
@@ -96,7 +158,7 @@ func buildHashJoin(ctx *Ctx, n *plan.HashJoin) (Iterator, error) {
 		return nil, err
 	}
 	ll, rl := plan.LayoutOf(n.Left.Columns()), plan.LayoutOf(n.Right.Columns())
-	j := &hashJoin{left: l, right: r, leftJoin: n.Kind == sql.JoinLeft, rightWidth: len(n.Right.Columns())}
+	j := &hashJoin{left: l, right: r, mode: modeOf(n.Kind), rightWidth: len(n.Right.Columns())}
 	for i := range n.LeftKeys {
 		lk, err := plan.Compile(n.LeftKeys[i], ll)
 		if err != nil {
@@ -108,7 +170,7 @@ func buildHashJoin(ctx *Ctx, n *plan.HashJoin) (Iterator, error) {
 		}
 		j.leftKeys, j.rightKeys = append(j.leftKeys, lk), append(j.rightKeys, rk)
 	}
-	if j.residual, err = compileOpt(n.Residual, plan.LayoutOf(n.Columns())); err != nil {
+	if j.residual, err = compileOpt(n.Residual, joinedLayout(n.Left.Columns(), n.Right.Columns())); err != nil {
 		return nil, err
 	}
 	return j, nil
@@ -186,13 +248,22 @@ func (j *hashJoin) Next() (types.Row, error) {
 			}
 			if ok {
 				j.matched = true
-				return out, nil
+				emit, done := onMatch(j.mode, j.cur, out)
+				if done {
+					j.bi = len(j.bucket)
+				}
+				if emit != nil {
+					if done {
+						j.cur = nil
+					}
+					return emit, nil
+				}
 			}
 		}
 		l := j.cur
 		j.cur = nil
-		if j.leftJoin && !j.matched {
-			return concatRows(l, nullRow(j.rightWidth)), nil
+		if r := onExhausted(j.mode, l, j.matched, j.rightWidth); r != nil {
+			return r, nil
 		}
 	}
 }
@@ -207,7 +278,7 @@ type indexJoin struct {
 	keys        []plan.Evaluator
 	rightFilter plan.Evaluator
 	residual    plan.Evaluator
-	leftJoin    bool
+	mode        joinMode
 
 	cur     types.Row
 	matches []types.Row
@@ -220,7 +291,7 @@ func buildIndexJoin(ctx *Ctx, n *plan.IndexJoin) (Iterator, error) {
 	if err != nil {
 		return nil, err
 	}
-	j := &indexJoin{ctx: ctx, node: n, left: l, leftJoin: n.Kind == sql.JoinLeft}
+	j := &indexJoin{ctx: ctx, node: n, left: l, mode: modeOf(n.Kind)}
 	ll := plan.LayoutOf(n.Left.Columns())
 	for _, k := range n.Keys {
 		ev, err := plan.Compile(k, ll)
@@ -232,7 +303,7 @@ func buildIndexJoin(ctx *Ctx, n *plan.IndexJoin) (Iterator, error) {
 	if j.rightFilter, err = compileOpt(n.RightFilter, plan.LayoutOf(n.Right.Cols)); err != nil {
 		return nil, err
 	}
-	if j.residual, err = compileOpt(n.Residual, plan.LayoutOf(n.Columns())); err != nil {
+	if j.residual, err = compileOpt(n.Residual, joinedLayout(n.Left.Columns(), n.Right.Cols)); err != nil {
 		return nil, err
 	}
 	return j, nil
@@ -317,13 +388,22 @@ func (j *indexJoin) Next() (types.Row, error) {
 			}
 			if ok {
 				j.matched = true
-				return out, nil
+				emit, done := onMatch(j.mode, j.cur, out)
+				if done {
+					j.mi = len(j.matches)
+				}
+				if emit != nil {
+					if done {
+						j.cur = nil
+					}
+					return emit, nil
+				}
 			}
 		}
 		l := j.cur
 		j.cur = nil
-		if j.leftJoin && !j.matched {
-			return concatRows(l, nullRow(len(j.node.Right.Cols))), nil
+		if r := onExhausted(j.mode, l, j.matched, len(j.node.Right.Cols)); r != nil {
+			return r, nil
 		}
 	}
 }

@@ -355,51 +355,50 @@ func (s *Session) lockFor(ctx context.Context, t *txn, catMode lock.Mode, read, 
 	return nil
 }
 
-// tablesIn lists the base tables a FROM clause reads.
-func tablesIn(te sql.TableExpr, out []string) []string {
-	switch te := te.(type) {
-	case *sql.TableRef:
-		return append(out, te.Name)
-	case *sql.Join:
-		return tablesIn(te.Right, tablesIn(te.Left, out))
-	}
-	return out
-}
-
-func selectTables(s *sql.Select) []string {
-	if s == nil || s.From == nil {
-		return nil
-	}
-	return tablesIn(s.From, nil)
-}
-
 // ---------------------------------------------------------------------------
 // Statement dispatch
 // ---------------------------------------------------------------------------
 
-func (s *Session) planner(t *txn) *plan.Planner {
-	return plan.New(t.cat, &rowCounter{s: s, t: t})
+// planner returns a planner for one statement. Subqueries it plans run in
+// ectx.
+func (s *Session) planner(t *txn, ectx *exec.Ctx) *plan.Planner {
+	p := plan.New(t.cat, &rowCounter{s: s, t: t})
+	p.OnSubplan = func(sp *plan.SubPlan) { exec.AttachSubquery(ectx, sp) }
+	return p
+}
+
+func (s *Session) execCtx(ctx context.Context, t *txn) *exec.Ctx {
+	return &exec.Ctx{Tx: t.st, Interrupt: interrupt(ctx)}
+}
+
+// explainWithSubplans renders a plan followed by its SubPlans.
+func explainWithSubplans(root plan.Node, subs []*plan.SubPlan, annotate func(plan.Node) string) string {
+	text := plan.Explain(root, annotate)
+	for _, sp := range subs {
+		text += "\n" + sp.Header() + "\n" + indent(plan.Explain(sp.Root, annotate))
+	}
+	return text
 }
 
 func (s *Session) run(ctx context.Context, t *txn, st sql.Statement) (*Result, error) {
 	switch st := st.(type) {
 	case *sql.Select:
-		if err := s.lockFor(ctx, t, lock.Shared, selectTables(st), nil); err != nil {
+		if err := s.lockFor(ctx, t, lock.Shared, sql.TablesRead(st), nil); err != nil {
 			return nil, err
 		}
 		return s.runSelect(ctx, t, st)
 	case *sql.Insert:
-		if err := s.lockFor(ctx, t, lock.Shared, selectTables(st.Select), []string{st.Table}); err != nil {
+		if err := s.lockFor(ctx, t, lock.Shared, sql.TablesRead(st), []string{st.Table}); err != nil {
 			return nil, err
 		}
 		return s.runInsert(ctx, t, st)
 	case *sql.Update:
-		if err := s.lockFor(ctx, t, lock.Shared, nil, []string{st.Table}); err != nil {
+		if err := s.lockFor(ctx, t, lock.Shared, sql.TablesRead(st), []string{st.Table}); err != nil {
 			return nil, err
 		}
 		return s.runUpdate(ctx, t, st)
 	case *sql.Delete:
-		if err := s.lockFor(ctx, t, lock.Shared, nil, []string{st.Table}); err != nil {
+		if err := s.lockFor(ctx, t, lock.Shared, sql.TablesRead(st), []string{st.Table}); err != nil {
 			return nil, err
 		}
 		return s.runDelete(ctx, t, st)
@@ -423,11 +422,12 @@ func interrupt(ctx context.Context) func() error {
 }
 
 func (s *Session) runSelect(ctx context.Context, t *txn, st *sql.Select) (*Result, error) {
-	q, err := s.planner(t).PlanSelect(st)
+	ectx := s.execCtx(ctx, t)
+	q, err := s.planner(t, ectx).PlanSelect(st)
 	if err != nil {
 		return nil, err
 	}
-	it, err := exec.Build(&exec.Ctx{Tx: t.st, Interrupt: interrupt(ctx)}, q.Root)
+	it, err := exec.Build(ectx, q.Root)
 	if err != nil {
 		return nil, err
 	}
@@ -442,18 +442,20 @@ func (s *Session) runExplain(ctx context.Context, t *txn, st *sql.Explain) (*Res
 	var text string
 	switch inner := st.Stmt.(type) {
 	case *sql.Select:
-		if err := s.lockFor(ctx, t, lock.Shared, selectTables(inner), nil); err != nil {
+		if err := s.lockFor(ctx, t, lock.Shared, sql.TablesRead(inner), nil); err != nil {
 			return nil, err
 		}
-		q, err := s.planner(t).PlanSelect(inner)
+		ectx := s.execCtx(ctx, t)
+		ectx.Analyze = st.Analyze
+		p := s.planner(t, ectx)
+		q, err := p.PlanSelect(inner)
 		if err != nil {
 			return nil, err
 		}
 		if !st.Analyze {
-			text = plan.Explain(q.Root, nil)
+			text = explainWithSubplans(q.Root, p.Subplans, nil)
 			break
 		}
-		ectx := &exec.Ctx{Tx: t.st, Analyze: true, Interrupt: interrupt(ctx)}
 		it, err := exec.Build(ectx, q.Root)
 		if err != nil {
 			return nil, err
@@ -464,7 +466,7 @@ func (s *Session) runExplain(ctx context.Context, t *txn, st *sql.Explain) (*Res
 			return nil, err
 		}
 		elapsed := time.Since(start)
-		text = plan.Explain(q.Root, func(n plan.Node) string {
+		text = explainWithSubplans(q.Root, p.Subplans, func(n plan.Node) string {
 			ns := ectx.Stats[n]
 			if ns == nil {
 				return "(never executed)"
@@ -483,28 +485,30 @@ func (s *Session) runExplain(ctx context.Context, t *txn, st *sql.Explain) (*Res
 			d := inner.(*sql.Delete)
 			table, where, verb = d.Table, d.Where, "Delete"
 		}
-		if err := s.lockFor(ctx, t, lock.Shared, []string{table}, nil); err != nil {
+		if err := s.lockFor(ctx, t, lock.Shared, append(sql.TablesRead(inner), table), nil); err != nil {
 			return nil, err
 		}
-		tg, err := s.planner(t).PlanTarget(table, where)
+		p := s.planner(t, s.execCtx(ctx, t))
+		tg, err := p.PlanTarget(table, where)
 		if err != nil {
 			return nil, err
 		}
-		text = verb + " " + table + "\n" + indent(plan.Explain(tg.Node, nil))
+		text = verb + " " + table + "\n" + indent(explainWithSubplans(tg.Node, p.Subplans, nil))
 	case *sql.Insert:
 		if st.Analyze {
 			return nil, errors.New("EXPLAIN ANALYZE supports SELECT only")
 		}
 		text = "Insert into " + inner.Table
 		if inner.Select != nil {
-			if err := s.lockFor(ctx, t, lock.Shared, selectTables(inner.Select), nil); err != nil {
+			if err := s.lockFor(ctx, t, lock.Shared, sql.TablesRead(inner), nil); err != nil {
 				return nil, err
 			}
-			q, err := s.planner(t).PlanSelect(inner.Select)
+			p := s.planner(t, s.execCtx(ctx, t))
+			q, err := p.PlanSelect(inner.Select)
 			if err != nil {
 				return nil, err
 			}
-			text += "\n" + indent(plan.Explain(q.Root, nil))
+			text += "\n" + indent(explainWithSubplans(q.Root, p.Subplans, nil))
 		} else {
 			text += fmt.Sprintf(" (%d rows of VALUES)", len(inner.Rows))
 		}

@@ -13,7 +13,6 @@ import (
 	"github.com/mananbatraa/sql-query-engine/internal/btree"
 	"github.com/mananbatraa/sql-query-engine/internal/catalog"
 	"github.com/mananbatraa/sql-query-engine/internal/plan"
-	"github.com/mananbatraa/sql-query-engine/internal/sql"
 	"github.com/mananbatraa/sql-query-engine/internal/storage"
 	"github.com/mananbatraa/sql-query-engine/internal/types"
 )
@@ -75,7 +74,21 @@ func build(ctx *Ctx, n plan.Node) (Iterator, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &indexScan{ctx: ctx, node: n, filter: f}, nil
+		is := &indexScan{ctx: ctx, node: n, filter: f}
+		for _, e := range n.Range.Eq {
+			ev, err := plan.Compile(e, plan.Layout{})
+			if err != nil {
+				return nil, err
+			}
+			is.eq = append(is.eq, ev)
+		}
+		if is.lo, err = compileOpt(n.Range.Lo, plan.Layout{}); err != nil {
+			return nil, err
+		}
+		if is.hi, err = compileOpt(n.Range.Hi, plan.Layout{}); err != nil {
+			return nil, err
+		}
+		return is, nil
 	case *plan.Filter:
 		in, err := Build(ctx, n.Input)
 		if err != nil {
@@ -108,11 +121,11 @@ func build(ctx *Ctx, n plan.Node) (Iterator, error) {
 		if err != nil {
 			return nil, err
 		}
-		cond, err := compileOpt(n.Cond, plan.LayoutOf(n.Columns()))
+		cond, err := compileOpt(n.Cond, joinedLayout(n.Left.Columns(), n.Right.Columns()))
 		if err != nil {
 			return nil, err
 		}
-		return &nlJoin{left: l, right: r, cond: cond, leftJoin: n.Kind == sql.JoinLeft, rightWidth: len(n.Right.Columns())}, nil
+		return &nlJoin{left: l, right: r, cond: cond, mode: modeOf(n.Kind), rightWidth: len(n.Right.Columns())}, nil
 	case *plan.HashJoin:
 		return buildHashJoin(ctx, n)
 	case *plan.IndexJoin:
@@ -140,6 +153,16 @@ func build(ctx *Ctx, n plan.Node) (Iterator, error) {
 			return nil, err
 		}
 		return &distinctIter{in: in}, nil
+	case *plan.SetOp:
+		l, err := Build(ctx, n.Left)
+		if err != nil {
+			return nil, err
+		}
+		r, err := Build(ctx, n.Right)
+		if err != nil {
+			return nil, err
+		}
+		return &setOpIter{op: n.Op, left: l, right: r}, nil
 	case *plan.Limit:
 		in, err := Build(ctx, n.Input)
 		if err != nil {
@@ -321,6 +344,8 @@ type indexScan struct {
 	ctx    *Ctx
 	node   *plan.IndexScan
 	filter plan.Evaluator
+	eq     []plan.Evaluator // key range bounds, evaluated at Open
+	lo, hi plan.Evaluator
 	cur    *btree.Cursor
 	prefix []byte
 	upper  []byte // inclusive upper bound on keys, nil if none
@@ -329,16 +354,52 @@ type indexScan struct {
 	n      int
 }
 
+// bounds evaluates the key range. ok=false means a bound is NULL, so no
+// row can match.
+func (s *indexScan) bounds() (eq []types.Value, lo, hi *types.Value, ok bool, err error) {
+	eq = make([]types.Value, len(s.eq))
+	for i, ev := range s.eq {
+		if eq[i], err = ev(nil); err != nil || eq[i].IsNull() {
+			return nil, nil, nil, false, err
+		}
+	}
+	bound := func(ev plan.Evaluator) (*types.Value, bool, error) {
+		if ev == nil {
+			return nil, true, nil
+		}
+		v, err := ev(nil)
+		if err != nil || v.IsNull() {
+			return nil, false, err
+		}
+		return &v, true, nil
+	}
+	if lo, ok, err = bound(s.lo); !ok {
+		return nil, nil, nil, false, err
+	}
+	if hi, ok, err = bound(s.hi); !ok {
+		return nil, nil, nil, false, err
+	}
+	return eq, lo, hi, true, nil
+}
+
 func (s *indexScan) Open() error {
 	n := s.node
 	s.done, s.point, s.cur, s.upper, s.prefix = false, nil, nil, nil, nil
 	tx := s.ctx.Tx
 	t := n.Table
+	eq, lo, hi, ok, err := s.bounds()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		s.done = true
+		return nil
+	}
 	if n.Index == nil {
 		// Rowid tree.
-		if len(n.Range.Eq) == 1 {
-			id, ok := rowidValue(n.Range.Eq[0], false)
-			if !ok || (n.Range.Eq[0].K == types.KindFloat && float64(id) != n.Range.Eq[0].F) {
+		if len(eq) == 1 {
+			id, ok := rowidValue(eq[0], false)
+			if !ok || (eq[0].K == types.KindFloat && float64(id) != eq[0].F) {
 				s.done = true
 				return nil
 			}
@@ -353,32 +414,32 @@ func (s *indexScan) Open() error {
 			return nil
 		}
 		start := []byte(nil)
-		if n.Range.Lo != nil {
-			if n.Range.Lo.IsNumeric() {
-				id, ok := rowidValue(*n.Range.Lo, true)
+		if lo != nil {
+			if lo.IsNumeric() {
+				id, ok := rowidValue(*lo, true)
 				if ok {
 					start = types.RowIDKey(id)
 				}
-			} else if n.Range.Lo.K == types.KindText {
+			} else if lo.K == types.KindText {
 				s.done = true // numbers sort before text: nothing is >= a string
 				return nil
 			}
 		}
-		if n.Range.Hi != nil && n.Range.Hi.IsNumeric() {
-			if id, ok := rowidValue(*n.Range.Hi, false); ok {
+		if hi != nil && hi.IsNumeric() {
+			if id, ok := rowidValue(*hi, false); ok {
 				s.upper = types.RowIDKey(id)
 			}
 		}
 		s.cur = btree.Open(tx, t.Root).Seek(start)
 		return s.cur.Err()
 	}
-	s.prefix = IndexPrefix(n.Range.Eq)
+	s.prefix = IndexPrefix(eq)
 	start := s.prefix
-	if n.Range.Lo != nil {
-		start = types.EncodeKey(append([]byte(nil), s.prefix...), *n.Range.Lo)
+	if lo != nil {
+		start = types.EncodeKey(append([]byte(nil), s.prefix...), *lo)
 	}
-	if n.Range.Hi != nil {
-		s.upper = append(types.EncodeKey(append([]byte(nil), s.prefix...), *n.Range.Hi), 0xFF)
+	if hi != nil {
+		s.upper = append(types.EncodeKey(append([]byte(nil), s.prefix...), *hi), 0xFF)
 	}
 	s.cur = btree.Open(tx, n.Index.Root).Seek(start)
 	return s.cur.Err()

@@ -24,6 +24,7 @@ type Query struct {
 type rel struct {
 	access *TableAccess
 	lj     *leftJoin
+	node   Node // a derived table (subquery in FROM), already planned
 	cols   map[ColID]bool
 }
 
@@ -76,8 +77,17 @@ func (p *Planner) planLeftJoin(lj *leftJoin, pushed []Expr) (Node, error) {
 
 // PlanSelect plans a SELECT statement.
 func (p *Planner) PlanSelect(s *sql.Select) (*Query, error) {
+	return p.planSelect(s, nil)
+}
+
+// planSelect plans a query; corr is non-nil for a subquery planned as a
+// SubPlan, whose scope then reaches the enclosing query's columns.
+func (p *Planner) planSelect(s *sql.Select, corr *corrCtx) (*Query, error) {
+	if len(s.Compound) > 0 {
+		return p.planCompound(s, corr)
+	}
 	var root Node
-	sc := &scope{}
+	sc := &scope{corr: corr}
 	var conds []Expr
 	if s.From == nil {
 		root = &Values{base{est: Estimate{Rows: 1}}}
@@ -87,16 +97,37 @@ func (p *Planner) PlanSelect(s *sql.Select) (*Query, error) {
 			return nil, err
 		}
 		sc = fsc
+		sc.corr = corr
 		conds = fromConds
+		var semis []*semiJoin
 		if s.Where != nil {
-			w, err := p.bind(sc, s.Where, false)
-			if err != nil {
-				return nil, err
+			var rest []sql.Expr
+			for _, c := range sqlConjuncts(s.Where) {
+				sj, err := p.trySemiJoin(sc, c)
+				if err != nil {
+					return nil, err
+				}
+				if sj != nil {
+					semis = append(semis, sj)
+				} else {
+					rest = append(rest, c)
+				}
 			}
-			conds = append(conds, Conjuncts(w)...)
+			for _, c := range rest {
+				w, err := p.bind(sc, c, false)
+				if err != nil {
+					return nil, err
+				}
+				conds = append(conds, Conjuncts(w)...)
+			}
 		}
 		if root, err = p.planRegion(rels, conds); err != nil {
 			return nil, err
+		}
+		for _, sj := range semis {
+			if root, err = p.planSemiJoin(root, sj); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if s.From == nil && s.Where != nil {
@@ -279,6 +310,25 @@ func (p *Planner) PlanSelect(s *sql.Select) (*Query, error) {
 		d.est = Estimate{Rows: math.Max(1, root.Est().Rows*0.5), Cost: root.Est().Cost + root.Est().Rows*cpuRow}
 		root = d
 	}
+	var err error
+	if root, err = p.sortLimit(root, keys, s); err != nil {
+		return nil, err
+	}
+	if hidden > 0 {
+		trim := &Project{Input: root}
+		n := len(items)
+		for i := range n {
+			trim.Exprs = append(trim.Exprs, &ColRef{ID: proj.cols[i], Name: names[i]})
+			trim.cols = append(trim.cols, p.newCol())
+		}
+		trim.est = root.Est()
+		root = trim
+	}
+	return &Query{Root: root, Names: names}, nil
+}
+
+// sortLimit adds ORDER BY (keys) and LIMIT/OFFSET on top of root.
+func (p *Planner) sortLimit(root Node, keys []SortKey, s *sql.Select) (Node, error) {
 	if len(keys) > 0 {
 		srt := &Sort{Input: root, Keys: keys, TopN: -1}
 		srt.cols = root.Columns()
@@ -314,17 +364,7 @@ func (p *Planner) PlanSelect(s *sql.Select) (*Query, error) {
 		lim.est = Estimate{Rows: rows, Cost: root.Est().Cost}
 		root = lim
 	}
-	if hidden > 0 {
-		trim := &Project{Input: root}
-		n := len(items)
-		for i := range n {
-			trim.Exprs = append(trim.Exprs, &ColRef{ID: proj.cols[i], Name: names[i]})
-			trim.cols = append(trim.cols, p.newCol())
-		}
-		trim.est = root.Est()
-		root = trim
-	}
-	return &Query{Root: root, Names: names}, nil
+	return root, nil
 }
 
 func starBefore(items []sql.SelectItem, pos int) bool {
@@ -380,6 +420,14 @@ func (a *aggRewriter) rewrite(e Expr) (Expr, error) {
 			return &ColRef{ID: a.groupIDs[i], Name: s}, nil
 		}
 	}
+	// t.c and c name the same column: match column references by id.
+	if c, ok := e.(*ColRef); ok {
+		for i, g := range a.groupBy {
+			if gc, ok := g.(*ColRef); ok && gc.ID == c.ID {
+				return &ColRef{ID: a.groupIDs[i], Name: s}, nil
+			}
+		}
+	}
 	switch x := e.(type) {
 	case *AggCall:
 		for i, existing := range a.aggs {
@@ -408,6 +456,18 @@ func (p *Planner) flatten(te sql.TableExpr) ([]*rel, []Expr, *scope, error) {
 			return nil, nil, nil, err
 		}
 		return []*rel{newBaseRel(acc)}, nil, sc, nil
+	case *sql.DerivedTable:
+		q, err := p.planSelect(te.Select, nil)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		r := &rel{node: q.Root, cols: map[ColID]bool{}}
+		sc := &scope{}
+		for i, id := range q.Root.Columns() {
+			r.cols[id] = true
+			sc.cols = append(sc.cols, scopeCol{table: te.Alias, name: q.Names[i], id: id})
+		}
+		return []*rel{r}, nil, sc, nil
 	case *sql.Join:
 		lrels, lconds, lsc, err := p.flatten(te.Left)
 		if err != nil {
@@ -529,6 +589,10 @@ func (p *Planner) planRegion(rels []*rel, conds []Expr) (Node, error) {
 	for i, r := range rels {
 		if r.access != nil {
 			planned[i] = p.accessPath(*r.access, single[i])
+			continue
+		}
+		if r.node != nil {
+			planned[i] = p.filter(r.node, single[i])
 			continue
 		}
 		var pushed, above []Expr
@@ -692,16 +756,30 @@ func colSet(cols []ColID) map[ColID]bool {
 
 func (p *Planner) joinRows(kind sql.JoinKind, l, r Node, conds []Expr) float64 {
 	rows := l.Est().Rows * r.Est().Rows * p.selectivity(conds)
-	if kind == sql.JoinLeft {
+	switch kind {
+	case sql.JoinLeft:
 		rows = math.Max(rows, l.Est().Rows)
+	case sql.JoinSemi:
+		rows = math.Min(rows, l.Est().Rows)
+	case sql.JoinAnti:
+		rows = math.Max(l.Est().Rows-math.Min(rows, l.Est().Rows), l.Est().Rows*0.1)
 	}
 	return rows
+}
+
+// joinCols is a join's output: both sides, or the left alone for semi and
+// anti joins.
+func joinCols(kind sql.JoinKind, left []ColID, right []ColID) []ColID {
+	if kind == sql.JoinSemi || kind == sql.JoinAnti {
+		return append([]ColID{}, left...)
+	}
+	return append(append([]ColID{}, left...), right...)
 }
 
 // bestJoin picks between hash join and nested-loop join for two planned
 // inputs.
 func (p *Planner) bestJoin(kind sql.JoinKind, left, right Node, conds []Expr) Node {
-	cols := append(append([]ColID{}, left.Columns()...), right.Columns()...)
+	cols := joinCols(kind, left.Columns(), right.Columns())
 	rows := p.joinRows(kind, left, right, conds)
 	if kind == sql.JoinInner && len(conds) == 0 {
 		kind = sql.JoinCross
@@ -765,7 +843,7 @@ func (p *Planner) joinWithBase(kind sql.JoinKind, left Node, r *rel, rightFilter
 		// are equal exactly when the values compare equal.
 		ij := &IndexJoin{Kind: kind, Left: left, Right: acc, Index: ix, Keys: keys,
 			RightFilter: AndAll(rightFilters), Residual: AndAll(residual)}
-		ij.cols = append(append([]ColID{}, left.Columns()...), acc.Cols...)
+		ij.cols = joinCols(kind, left.Columns(), acc.Cols)
 		le := left.Est()
 		rows := p.joinRows(kind, left, right, conds)
 		ij.est = Estimate{Rows: rows, Cost: le.Cost + le.Rows*(probeCost+matchesPerKey*cpuRow) + rows*cpuRow}

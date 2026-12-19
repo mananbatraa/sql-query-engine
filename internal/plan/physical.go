@@ -6,7 +6,6 @@ import (
 
 	"github.com/mananbatraa/sql-query-engine/internal/catalog"
 	"github.com/mananbatraa/sql-query-engine/internal/sql"
-	"github.com/mananbatraa/sql-query-engine/internal/types"
 )
 
 // Estimate is the planner's guess at a node's output size and total cost.
@@ -51,10 +50,13 @@ func (t TableAccess) label() string {
 // KeyRange describes the index entries an index scan reads: equality values
 // for a prefix of the index columns, then an optional inclusive range on the
 // next column. The predicates that produced it are always re-checked by the
-// scan's Filter, so the range may be a superset.
+// scan's Filter, so the range may be a superset. The bounds are constant
+// expressions evaluated when the scan opens: usually literals, but also
+// outer-row parameters of a correlated subquery or uncorrelated subqueries.
+// A NULL bound matches nothing.
 type KeyRange struct {
-	Eq     []types.Value
-	Lo, Hi *types.Value
+	Eq     []Expr
+	Lo, Hi Expr
 	// Text is a human-readable description for EXPLAIN.
 	Text string
 }
@@ -202,6 +204,10 @@ func joinKind(k sql.JoinKind) string {
 		return "left"
 	case sql.JoinCross:
 		return "cross"
+	case sql.JoinSemi:
+		return "semi"
+	case sql.JoinAnti:
+		return "anti"
 	}
 	return "inner"
 }

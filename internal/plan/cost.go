@@ -164,10 +164,11 @@ func (p *Planner) sel(e Expr) float64 {
 }
 
 // sarg is a predicate usable to bound an index range: column op constant.
+// val is a Const when the constant could be folded at plan time.
 type sarg struct {
 	col  int // table column index, -1 for rowid
 	op   string
-	val  types.Value
+	val  Expr
 	expr Expr
 }
 
@@ -218,40 +219,53 @@ func (p *Planner) sargs(acc TableAccess, conds []Expr) []sarg {
 		if !ok {
 			continue
 		}
-		v, err := EvalConstant(other)
-		if err != nil || v.IsNull() {
-			continue
+		val := other
+		if Foldable(other) {
+			v, err := EvalConstant(other)
+			if err != nil || v.IsNull() {
+				continue
+			}
+			val = &Const{v}
 		}
 		if ci == -1 && acc.Table.RowIDCol >= 0 {
 			ci = acc.Table.RowIDCol
 		}
-		out = append(out, sarg{col: ci, op: op, val: v, expr: c})
+		out = append(out, sarg{col: ci, op: op, val: val, expr: c})
 	}
 	return out
 }
 
-// rangeFor builds the key range for one column from its sargs.
-func rangeFor(sargs []sarg, col int) (eq *types.Value, lo, hi *types.Value, used []sarg) {
+// rangeFor builds the key range for one column from its sargs. When two
+// bounds on the same side are both literals the tighter one wins; otherwise
+// the first is kept (the filter re-checks the other).
+func rangeFor(sargs []sarg, col int) (eq, lo, hi Expr, used []sarg) {
+	tighter := func(cur, v Expr, sign int) bool {
+		if cur == nil {
+			return true
+		}
+		a, ok1 := cur.(*Const)
+		b, ok2 := v.(*Const)
+		return ok1 && ok2 && types.Compare(b.V, a.V)*sign > 0
+	}
 	for i := range sargs {
 		s := &sargs[i]
 		if s.col != col {
 			continue
 		}
-		v := s.val
 		switch s.op {
 		case "=":
 			if eq == nil {
-				eq = &v
+				eq = s.val
 				used = append(used, *s)
 			}
 		case ">", ">=":
-			if lo == nil || types.Compare(v, *lo) > 0 {
-				lo = &v
+			if tighter(lo, s.val, 1) {
+				lo = s.val
 			}
 			used = append(used, *s)
 		case "<", "<=":
-			if hi == nil || types.Compare(v, *hi) < 0 {
-				hi = &v
+			if tighter(hi, s.val, -1) {
+				hi = s.val
 			}
 			used = append(used, *s)
 		}
@@ -259,16 +273,16 @@ func rangeFor(sargs []sarg, col int) (eq *types.Value, lo, hi *types.Value, used
 	return eq, lo, hi, used
 }
 
-func describeRange(names []string, eq []types.Value, rangeCol string, lo, hi *types.Value) string {
+func describeRange(names []string, eq []Expr, rangeCol string, lo, hi Expr) string {
 	var parts []string
 	for i, v := range eq {
-		parts = append(parts, fmt.Sprintf("%s = %s", names[i], v.SQLLiteral()))
+		parts = append(parts, fmt.Sprintf("%s = %s", names[i], v.String()))
 	}
 	if lo != nil {
-		parts = append(parts, fmt.Sprintf("%s >= %s", rangeCol, lo.SQLLiteral()))
+		parts = append(parts, fmt.Sprintf("%s >= %s", rangeCol, lo.String()))
 	}
 	if hi != nil {
-		parts = append(parts, fmt.Sprintf("%s <= %s", rangeCol, hi.SQLLiteral()))
+		parts = append(parts, fmt.Sprintf("%s <= %s", rangeCol, hi.String()))
 	}
 	if len(parts) == 0 {
 		return "full"
@@ -314,7 +328,7 @@ func (p *Planner) accessPath(acc TableAccess, filters []Expr) Node {
 		r := KeyRange{}
 		var matched float64
 		if eq != nil {
-			r.Eq = []types.Value{*eq}
+			r.Eq = []Expr{eq}
 			matched = 1
 		} else {
 			r.Lo, r.Hi = lo, hi
@@ -336,7 +350,7 @@ func (p *Planner) accessPath(acc TableAccess, filters []Expr) Node {
 		for _, col := range ix.Columns {
 			eq, lo, hi, u := rangeFor(sargs, col)
 			if eq != nil {
-				r.Eq = append(r.Eq, *eq)
+				r.Eq = append(r.Eq, eq)
 				names = append(names, colName(col))
 				for _, x := range u {
 					if x.op == "=" {

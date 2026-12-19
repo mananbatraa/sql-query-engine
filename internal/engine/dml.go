@@ -44,7 +44,8 @@ func (s *Session) runInsert(ctx context.Context, t *txn, st *sql.Insert) (*Resul
 			positions = append(positions, i)
 		}
 	}
-	p := s.planner(t)
+	ectx := s.execCtx(ctx, t)
+	p := s.planner(t, ectx)
 	var source []types.Row
 	if st.Select != nil {
 		q, err := p.PlanSelect(st.Select)
@@ -54,7 +55,7 @@ func (s *Session) runInsert(ctx context.Context, t *txn, st *sql.Insert) (*Resul
 		if len(q.Names) != len(positions) {
 			return nil, fmt.Errorf("INSERT has %d target columns but SELECT returns %d", len(positions), len(q.Names))
 		}
-		it, err := exec.Build(&exec.Ctx{Tx: t.st, Interrupt: interrupt(ctx)}, q.Root)
+		it, err := exec.Build(ectx, q.Root)
 		if err != nil {
 			return nil, err
 		}
@@ -283,11 +284,12 @@ func (s *Session) deleteRow(t *txn, tbl *catalog.Table, row types.Row) error {
 // targetRows materializes the rows an UPDATE or DELETE affects before
 // changing anything (avoids the Halloween problem).
 func (s *Session) targetRows(ctx context.Context, t *txn, table string, where sql.Expr) (*plan.Target, []types.Row, error) {
-	tg, err := s.planner(t).PlanTarget(table, where)
+	ectx := s.execCtx(ctx, t)
+	tg, err := s.planner(t, ectx).PlanTarget(table, where)
 	if err != nil {
 		return nil, nil, err
 	}
-	it, err := exec.Build(&exec.Ctx{Tx: t.st, Interrupt: interrupt(ctx)}, tg.Node)
+	it, err := exec.Build(ectx, tg.Node)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -348,7 +350,10 @@ func (s *Session) runUpdate(ctx context.Context, t *txn, st *sql.Update) (*Resul
 		}
 		sets = append(sets, set{col, ev})
 	}
-	for _, old := range rows {
+	// Compute every new row before writing any, so subqueries in SET see the
+	// table as it was when the statement started.
+	newRows := make([]types.Row, len(rows))
+	for i, old := range rows {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -362,6 +367,10 @@ func (s *Session) runUpdate(ctx context.Context, t *txn, st *sql.Update) (*Resul
 		if tbl.RowIDCol >= 0 && nw[tbl.RowIDCol].IsNull() {
 			return nil, &ConstraintError{fmt.Sprintf("NOT NULL constraint failed: %s.%s", tbl.Name, tbl.Columns[tbl.RowIDCol].Name)}
 		}
+		newRows[i] = nw
+	}
+	for i, old := range rows {
+		nw := newRows[i]
 		if err := s.deleteRow(t, tbl, old); err != nil {
 			return nil, err
 		}
