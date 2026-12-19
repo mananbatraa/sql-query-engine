@@ -481,7 +481,40 @@ func (p *parser) deleteStmt() (Statement, error) {
 	return d, nil
 }
 
+// selectStmt parses a full query: one or more SELECT cores joined by set
+// operators, then ORDER BY / LIMIT / OFFSET for the whole result.
 func (p *parser) selectStmt() (*Select, error) {
+	s, err := p.selectCore()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		var op SetOp
+		switch {
+		case p.acceptKeyword("UNION"):
+			op = Union
+			if p.acceptKeyword("ALL") {
+				op = UnionAll
+			}
+		case p.acceptKeyword("INTERSECT"):
+			op = Intersect
+		case p.acceptKeyword("EXCEPT"):
+			op = Except
+		}
+		if op == 0 {
+			break
+		}
+		core, err := p.selectCore()
+		if err != nil {
+			return nil, err
+		}
+		s.Compound = append(s.Compound, CompoundPart{Op: op, Select: core})
+	}
+	return s, p.orderLimit(s)
+}
+
+// selectCore parses SELECT ... [HAVING ...], without ORDER BY or LIMIT.
+func (p *parser) selectCore() (*Select, error) {
 	if err := p.expectKeyword("SELECT"); err != nil {
 		return nil, err
 	}
@@ -522,11 +555,16 @@ func (p *parser) selectStmt() (*Select, error) {
 			return nil, err
 		}
 	}
+	return s, nil
+}
+
+func (p *parser) orderLimit(s *Select) error {
+	var err error
 	if p.acceptKeyword("ORDER", "BY") {
 		for {
 			e, err := p.expr()
 			if err != nil {
-				return nil, err
+				return err
 			}
 			o := OrderItem{Expr: e}
 			if p.acceptKeyword("DESC") {
@@ -542,21 +580,21 @@ func (p *parser) selectStmt() (*Select, error) {
 	}
 	if p.acceptKeyword("LIMIT") {
 		if s.Limit, err = p.expr(); err != nil {
-			return nil, err
+			return err
 		}
 		if p.acceptOp(",") { // LIMIT offset, count
 			s.Offset = s.Limit
 			if s.Limit, err = p.expr(); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
 	if p.acceptKeyword("OFFSET") {
 		if s.Offset, err = p.expr(); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return s, nil
+	return nil
 }
 
 func (p *parser) selectItem() (SelectItem, error) {
@@ -633,6 +671,21 @@ func (p *parser) fromClause() (TableExpr, error) {
 
 func (p *parser) tablePrimary() (TableExpr, error) {
 	if p.acceptOp("(") {
+		if p.isKeyword("SELECT") {
+			sel, err := p.selectStmt()
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expectOp(")"); err != nil {
+				return nil, err
+			}
+			p.acceptKeyword("AS")
+			if p.peek().Kind != TokIdent {
+				return nil, p.errorf("a subquery in FROM needs an alias")
+			}
+			alias, err := p.ident()
+			return &DerivedTable{Select: sel, Alias: alias}, err
+		}
 		te, err := p.fromClause()
 		if err != nil {
 			return nil, err
@@ -764,6 +817,13 @@ func (p *parser) postfixPredicate(l Expr, not bool) (Expr, error) {
 	case "IN":
 		if err := p.expectOp("("); err != nil {
 			return nil, err
+		}
+		if p.isKeyword("SELECT") {
+			sel, err := p.selectStmt()
+			if err != nil {
+				return nil, err
+			}
+			return &InSubquery{l, sel, not}, p.expectOp(")")
 		}
 		list, err := p.exprList()
 		if err != nil {
@@ -907,6 +967,13 @@ func (p *parser) primary() (Expr, error) {
 	case TokOp:
 		if t.Text == "(" {
 			p.next()
+			if p.isKeyword("SELECT") {
+				sel, err := p.selectStmt()
+				if err != nil {
+					return nil, err
+				}
+				return &Subquery{sel}, p.expectOp(")")
+			}
 			e, err := p.expr()
 			if err != nil {
 				return nil, err
@@ -926,6 +993,16 @@ func (p *parser) primary() (Expr, error) {
 			return &Literal{types.Bool(false)}, nil
 		case "CASE":
 			return p.caseExpr()
+		case "EXISTS":
+			p.next()
+			if err := p.expectOp("("); err != nil {
+				return nil, err
+			}
+			sel, err := p.selectStmt()
+			if err != nil {
+				return nil, err
+			}
+			return &Exists{sel}, p.expectOp(")")
 		case "CAST":
 			p.next()
 			if err := p.expectOp("("); err != nil {

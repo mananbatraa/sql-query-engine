@@ -31,6 +31,12 @@ func TestParseRoundTrip(t *testing.T) {
 		"ROLLBACK",
 		`SELECT "Weird Name", "select" FROM "Table"`,
 		`SELECT "key" FROM kv WHERE ("key" = 'k')`,
+		"SELECT a FROM t WHERE (EXISTS (SELECT 1 FROM u WHERE (u.a = t.a)) AND (NOT EXISTS (SELECT * FROM v)))",
+		"SELECT (SELECT MAX(b) FROM u WHERE (u.a = t.a)) AS m, (a IN (SELECT b FROM u)), (a NOT IN (SELECT b FROM u UNION SELECT c FROM v)) FROM t",
+		"SELECT d.x FROM (SELECT a AS x FROM t GROUP BY a) AS d JOIN u ON (u.a = d.x)",
+		"SELECT a FROM t UNION SELECT a FROM u UNION ALL SELECT b FROM v INTERSECT SELECT c FROM w EXCEPT SELECT 1 ORDER BY a DESC LIMIT 3",
+		"INSERT INTO t SELECT a FROM u EXCEPT SELECT a FROM v",
+		"UPDATE t SET a = (SELECT COUNT(*) FROM u) WHERE (b IN (SELECT b FROM v))",
 	}
 	for _, sql := range cases {
 		st, err := Parse(sql)
@@ -114,6 +120,7 @@ func FuzzParse(f *testing.F) {
 		"SELECT CASE WHEN a THEN b ELSE c END FROM t JOIN u ON t.a = u.b",
 		"CREATE TABLE t (a INT PRIMARY KEY, b TEXT DEFAULT 'q')",
 		"UPDATE t SET a = a * 2 WHERE b LIKE '%z' AND c NOT IN (1, 2)",
+		"SELECT (SELECT 1), x FROM (SELECT a x FROM t) d WHERE EXISTS (SELECT 1) AND y NOT IN (SELECT 2 UNION SELECT 3)",
 	} {
 		f.Add(s)
 	}

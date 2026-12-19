@@ -99,8 +99,34 @@ type OrderItem struct {
 	Desc bool
 }
 
-// Select is a SELECT query.
+// SetOp combines the rows of two queries.
+type SetOp uint8
+
+// Set operations. UNION, INTERSECT and EXCEPT remove duplicates; UNION ALL
+// keeps them.
+const (
+	Union SetOp = iota + 1
+	UnionAll
+	Intersect
+	Except
+)
+
+func (o SetOp) String() string {
+	return [...]string{"", "UNION", "UNION ALL", "INTERSECT", "EXCEPT"}[o]
+}
+
+// CompoundPart is one "op SELECT core" after the first core of a compound
+// query.
+type CompoundPart struct {
+	Op     SetOp
+	Select *Select // a core: no ORDER BY, LIMIT or OFFSET of its own
+}
+
+// Select is a SELECT query. When Compound is non-empty, the query is
+// "core op core op ...", evaluated left to right, and OrderBy, Limit and
+// Offset apply to the combined result.
 type Select struct {
+	Compound []CompoundPart
 	Distinct bool
 	Items    []SelectItem
 	From     TableExpr // nil for SELECT without FROM
@@ -124,6 +150,12 @@ type TableRef struct {
 	Alias string
 }
 
+// DerivedTable is a parenthesized SELECT in FROM: (SELECT ...) AS alias.
+type DerivedTable struct {
+	Select *Select
+	Alias  string
+}
+
 // JoinKind is the type of join.
 type JoinKind uint8
 
@@ -132,6 +164,10 @@ const (
 	JoinInner JoinKind = iota
 	JoinLeft
 	JoinCross
+	// JoinSemi and JoinAnti never come from the parser: the planner uses them
+	// for decorrelated EXISTS / IN (semi) and NOT EXISTS (anti) subqueries.
+	JoinSemi
+	JoinAnti
 )
 
 // Join combines two table expressions.
@@ -216,6 +252,17 @@ type (
 		X    Expr
 		Type types.Type
 	}
+	// Subquery is a scalar subquery: (SELECT ...). It yields the single
+	// column of its single row, NULL for no rows, and an error for more.
+	Subquery struct{ Select *Select }
+	// Exists is EXISTS (SELECT ...).
+	Exists struct{ Select *Select }
+	// InSubquery is x [NOT] IN (SELECT ...).
+	InSubquery struct {
+		X      Expr
+		Select *Select
+		Not    bool
+	}
 )
 
 func (*CreateTable) stmt() {}
@@ -232,20 +279,24 @@ func (*Rollback) stmt()    {}
 func (*Explain) stmt()     {}
 func (*Analyze) stmt()     {}
 
-func (*TableRef) tableExpr() {}
-func (*Join) tableExpr()     {}
+func (*TableRef) tableExpr()     {}
+func (*Join) tableExpr()         {}
+func (*DerivedTable) tableExpr() {}
 
-func (*Literal) expr()   {}
-func (*ColumnRef) expr() {}
-func (*Unary) expr()     {}
-func (*Binary) expr()    {}
-func (*IsNull) expr()    {}
-func (*Between) expr()   {}
-func (*InList) expr()    {}
-func (*Like) expr()      {}
-func (*FuncCall) expr()  {}
-func (*Case) expr()      {}
-func (*Cast) expr()      {}
+func (*Literal) expr()    {}
+func (*ColumnRef) expr()  {}
+func (*Unary) expr()      {}
+func (*Binary) expr()     {}
+func (*IsNull) expr()     {}
+func (*Between) expr()    {}
+func (*InList) expr()     {}
+func (*Like) expr()       {}
+func (*FuncCall) expr()   {}
+func (*Case) expr()       {}
+func (*Cast) expr()       {}
+func (*Subquery) expr()   {}
+func (*Exists) expr()     {}
+func (*InSubquery) expr() {}
 
 // ---------------------------------------------------------------------------
 // Rendering
@@ -420,6 +471,9 @@ func (s *Select) String() string {
 	if s.Having != nil {
 		b.WriteString(" HAVING " + s.Having.String())
 	}
+	for _, c := range s.Compound {
+		b.WriteString(" " + c.Op.String() + " " + c.Select.String())
+	}
 	if len(s.OrderBy) > 0 {
 		b.WriteString(" ORDER BY ")
 		for i, o := range s.OrderBy {
@@ -446,6 +500,10 @@ func (t *TableRef) String() string {
 		return QuoteIdent(t.Name) + " AS " + QuoteIdent(t.Alias)
 	}
 	return QuoteIdent(t.Name)
+}
+
+func (d *DerivedTable) String() string {
+	return "(" + d.Select.String() + ") AS " + QuoteIdent(d.Alias)
 }
 
 func (j *Join) String() string {
@@ -556,3 +614,15 @@ func (e *Case) String() string {
 }
 
 func (e *Cast) String() string { return "CAST(" + e.X.String() + " AS " + e.Type.String() + ")" }
+
+func (e *Subquery) String() string { return "(" + e.Select.String() + ")" }
+
+func (e *Exists) String() string { return "EXISTS (" + e.Select.String() + ")" }
+
+func (e *InSubquery) String() string {
+	not := ""
+	if e.Not {
+		not = "NOT "
+	}
+	return "(" + e.X.String() + " " + not + "IN (" + e.Select.String() + "))"
+}
