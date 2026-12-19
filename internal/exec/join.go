@@ -79,6 +79,7 @@ type hashJoin struct {
 	rightWidth          int
 
 	table   map[string][]types.Row
+	keyBuf  []byte
 	cur     types.Row
 	bucket  []types.Row
 	bi      int
@@ -113,20 +114,21 @@ func buildHashJoin(ctx *Ctx, n *plan.HashJoin) (Iterator, error) {
 	return j, nil
 }
 
-// hashKey encodes key values; ok=false if any is NULL (NULL never matches).
-func hashKey(keys []plan.Evaluator, r types.Row) (string, bool, error) {
-	var b []byte
+// hashKey encodes key values into buf; ok=false if any is NULL (NULL never
+// matches).
+func hashKey(buf []byte, keys []plan.Evaluator, r types.Row) ([]byte, bool, error) {
+	buf = buf[:0]
 	for _, k := range keys {
 		v, err := k(r)
 		if err != nil {
-			return "", false, err
+			return buf, false, err
 		}
 		if v.IsNull() {
-			return "", false, nil
+			return buf, false, nil
 		}
-		b = types.EncodeKey(b, v)
+		buf = types.EncodeKey(buf, v)
 	}
-	return string(b), true, nil
+	return buf, true, nil
 }
 
 func (j *hashJoin) Open() error {
@@ -142,12 +144,14 @@ func (j *hashJoin) Open() error {
 		if r == nil {
 			break
 		}
-		k, ok, err := hashKey(j.rightKeys, r)
-		if err != nil {
-			return err
+		var ok bool
+		var err2 error
+		j.keyBuf, ok, err2 = hashKey(j.keyBuf, j.rightKeys, r)
+		if err2 != nil {
+			return err2
 		}
 		if ok {
-			j.table[k] = append(j.table[k], r)
+			j.table[string(j.keyBuf)] = append(j.table[string(j.keyBuf)], r)
 		}
 	}
 	if err := j.right.Close(); err != nil {
@@ -163,13 +167,14 @@ func (j *hashJoin) Next() (types.Row, error) {
 			if err != nil || l == nil {
 				return nil, err
 			}
-			k, ok, err := hashKey(j.leftKeys, l)
+			var ok bool
+			j.keyBuf, ok, err = hashKey(j.keyBuf, j.leftKeys, l)
 			if err != nil {
 				return nil, err
 			}
 			j.cur, j.bucket, j.bi, j.matched = l, nil, 0, false
 			if ok {
-				j.bucket = j.table[k]
+				j.bucket = j.table[string(j.keyBuf)]
 			}
 		}
 		for j.bi < len(j.bucket) {

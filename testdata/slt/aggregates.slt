@@ -103,3 +103,41 @@ SELECT region FROM sales ORDER BY 5
 
 statement error ORDER BY expressions must appear in select list
 SELECT DISTINCT region FROM sales ORDER BY units
+
+# ORDER BY ... LIMIT uses a bounded heap; ties keep input order.
+statement ok
+CREATE TABLE tn (k INTEGER, v TEXT)
+
+statement ok
+INSERT INTO tn VALUES (3, 'a'), (1, 'b'), (3, 'c'), (2, 'd'), (1, 'e'), (5, 'f'), (NULL, 'g'), (3, 'h')
+
+query IT
+SELECT k, v FROM tn ORDER BY k DESC LIMIT 4
+----
+5 f
+3 a
+3 c
+3 h
+
+query IT
+SELECT k, v FROM tn ORDER BY k LIMIT 3 OFFSET 1
+----
+1 b
+1 e
+2 d
+
+query IT
+SELECT k, v FROM tn ORDER BY k LIMIT 0
+----
+
+query T
+SELECT v FROM tn ORDER BY v DESC LIMIT 100
+----
+h
+g
+f
+e
+d
+c
+b
+a

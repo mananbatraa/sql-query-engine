@@ -133,7 +133,7 @@ func build(ctx *Ctx, n plan.Node) (Iterator, error) {
 			}
 			desc[i] = k.Desc
 		}
-		return &sortIter{in: in, keys: keys, desc: desc}, nil
+		return &sortIter{in: in, keys: keys, desc: desc, topN: n.TopN}, nil
 	case *plan.Distinct:
 		in, err := Build(ctx, n.Input)
 		if err != nil {
@@ -196,7 +196,7 @@ func Run(it Iterator) ([]types.Row, error) {
 // DecodeTableRow decodes a stored row and appends its rowid, matching the
 // column layout of a TableAccess.
 func DecodeTableRow(t *catalog.Table, key, val []byte) (types.Row, error) {
-	r, err := types.DecodeRowExtra(val, 1+len(t.Columns))
+	r, err := types.DecodeRowExtra(val, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -541,6 +541,7 @@ type sortIter struct {
 	in   Iterator
 	keys []plan.Evaluator
 	desc []bool
+	topN int64 // < 0: sort everything
 	rows []sortRow
 	i    int
 }
@@ -548,6 +549,50 @@ type sortIter struct {
 type sortRow struct {
 	keys types.Row
 	row  types.Row
+	seq  int // input position, so equal keys keep input order (stable)
+}
+
+func (s *sortIter) less(a, b sortRow) int {
+	for i := range a.keys {
+		c := types.Compare(a.keys[i], b.keys[i])
+		if s.desc[i] {
+			c = -c
+		}
+		if c != 0 {
+			return c
+		}
+	}
+	return a.seq - b.seq
+}
+
+// heap helpers: a max-heap on less, so the root is the worst row kept.
+func (s *sortIter) up(i int) {
+	for i > 0 {
+		p := (i - 1) / 2
+		if s.less(s.rows[i], s.rows[p]) <= 0 {
+			return
+		}
+		s.rows[i], s.rows[p] = s.rows[p], s.rows[i]
+		i = p
+	}
+}
+
+func (s *sortIter) down(i int) {
+	n := len(s.rows)
+	for {
+		l, big := 2*i+1, i
+		if l < n && s.less(s.rows[l], s.rows[big]) > 0 {
+			big = l
+		}
+		if r := l + 1; r < n && s.less(s.rows[r], s.rows[big]) > 0 {
+			big = r
+		}
+		if big == i {
+			return
+		}
+		s.rows[i], s.rows[big] = s.rows[big], s.rows[i]
+		i = big
+	}
 }
 
 func (s *sortIter) Open() error {
@@ -555,6 +600,7 @@ func (s *sortIter) Open() error {
 	if err := s.in.Open(); err != nil {
 		return err
 	}
+	seq := 0
 	for {
 		r, err := s.in.Next()
 		if err != nil {
@@ -569,20 +615,20 @@ func (s *sortIter) Open() error {
 				return err
 			}
 		}
-		s.rows = append(s.rows, sortRow{k, r})
-	}
-	slices.SortStableFunc(s.rows, func(a, b sortRow) int {
-		for i := range a.keys {
-			c := types.Compare(a.keys[i], b.keys[i])
-			if s.desc[i] {
-				c = -c
-			}
-			if c != 0 {
-				return c
-			}
+		sr := sortRow{k, r, seq}
+		seq++
+		switch {
+		case s.topN < 0:
+			s.rows = append(s.rows, sr)
+		case int64(len(s.rows)) < s.topN:
+			s.rows = append(s.rows, sr)
+			s.up(len(s.rows) - 1)
+		case s.topN > 0 && s.less(sr, s.rows[0]) < 0:
+			s.rows[0] = sr
+			s.down(0)
 		}
-		return 0
-	})
+	}
+	slices.SortFunc(s.rows, s.less)
 	return nil
 }
 

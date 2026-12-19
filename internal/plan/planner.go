@@ -248,7 +248,7 @@ func (p *Planner) PlanSelect(s *sql.Select) (*Query, error) {
 		root = d
 	}
 	if len(keys) > 0 {
-		srt := &Sort{Input: root, Keys: keys}
+		srt := &Sort{Input: root, Keys: keys, TopN: -1}
 		srt.cols = root.Columns()
 		n := math.Max(root.Est().Rows, 1)
 		srt.est = Estimate{Rows: root.Est().Rows, Cost: root.Est().Cost + n*math.Log2(n+1)*cpuOp}
@@ -268,6 +268,13 @@ func (p *Planner) PlanSelect(s *sql.Select) (*Query, error) {
 			}
 		}
 		lim.cols = root.Columns()
+		if srt, ok := root.(*Sort); ok && lim.Limit >= 0 {
+			// ORDER BY ... LIMIT: keep only offset+limit rows in a heap.
+			srt.TopN = lim.Limit + lim.Offset
+			n := math.Max(srt.Input.Est().Rows, 1)
+			srt.est.Cost = srt.Input.Est().Cost + n*math.Log2(float64(srt.TopN)+2)*cpuOp
+			srt.est.Rows = math.Min(srt.est.Rows, float64(srt.TopN))
+		}
 		rows := math.Max(0, root.Est().Rows-float64(lim.Offset))
 		if lim.Limit >= 0 {
 			rows = math.Min(rows, float64(lim.Limit))

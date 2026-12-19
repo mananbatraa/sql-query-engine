@@ -133,11 +133,13 @@ type (
 		GroupBy []Expr
 		Aggs    []*AggCall
 	}
-	// Sort orders rows.
+	// Sort orders rows. With TopN >= 0 only the first TopN rows in order
+	// are kept, using a bounded heap instead of sorting everything.
 	Sort struct {
 		base
 		Input Node
 		Keys  []SortKey
+		TopN  int64
 	}
 	// Distinct removes duplicate rows.
 	Distinct struct {
@@ -261,6 +263,9 @@ func (n *Sort) Describe() string {
 		if k.Desc {
 			keys[i] += " DESC"
 		}
+	}
+	if n.TopN >= 0 {
+		return fmt.Sprintf("TopN %d by %s", n.TopN, strings.Join(keys, ", "))
 	}
 	return "Sort " + strings.Join(keys, ", ")
 }

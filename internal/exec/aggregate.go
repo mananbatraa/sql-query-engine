@@ -154,6 +154,7 @@ func (h *hashAgg) Open() error {
 		return err
 	}
 	index := map[string]*group{}
+	var kb []byte // reused key buffer
 	for {
 		r, err := h.in.Next()
 		if err != nil {
@@ -163,14 +164,14 @@ func (h *hashAgg) Open() error {
 			break
 		}
 		keys := make(types.Row, len(h.group))
-		var kb []byte
+		kb = kb[:0]
 		for i, g := range h.group {
 			if keys[i], err = g(r); err != nil {
 				return err
 			}
 			kb = types.EncodeKey(kb, keys[i])
 		}
-		g := index[string(kb)]
+		g := index[string(kb)] // no allocation for the lookup
 		if g == nil {
 			g = &group{keys: keys, states: make([]aggState, len(h.aggs))}
 			index[string(kb)] = g
