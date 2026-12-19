@@ -44,14 +44,46 @@ Built the whole engine from an empty repo, standard library only (Go 1.26):
   (159 records) run with two pool sizes + 3 fuzz targets. `golangci-lint`
   v2.16.0: 0 issues.
 
-## Next steps (runs 2 and 3)
+## Run 2 (Dec 19, 5:50 PM IST) — subqueries and set operations
+
+- Parser: scalar `(SELECT ...)`, `[NOT] EXISTS`, `x [NOT] IN (SELECT ...)`,
+  derived tables `(SELECT ...) AS t` in FROM, `UNION [ALL]` / `INTERSECT` /
+  `EXCEPT` with ORDER BY / LIMIT over the whole compound; `sql.TablesRead`
+  walks every nested SELECT (used for locking).
+- Planner: scopes chain to enclosing queries. Correlated references become
+  `OuterRef` parameters of a `SubPlan`; `EXISTS` / `NOT EXISTS` / `IN`
+  conjuncts in WHERE without aggregation are decorrelated into semi / anti
+  joins (hash, index-NL or NL chosen by cost). `NOT IN` stays a NULL-aware
+  hashed subplan.
+- Index key ranges are now expressions evaluated when the scan opens, so
+  `o.customer_id = $c.id` and `id = (SELECT MAX(id) ...)` use indexes.
+- Executor: semi/anti modes in all three join operators, `SetOp` iterator,
+  subplans built once and re-opened per run, correlated results memoized per
+  parameter tuple (bounded), EXPLAIN [ANALYZE] lists SubPlans with loops.
+- Engine: tables read only in subqueries are share-locked; UPDATE computes
+  all new rows before writing (SET subqueries see statement-start state);
+  DEFAULT rejects subqueries.
+- GROUP BY now matches `t.c` and `c` as the same column.
+- Tests: `subqueries.slt`, `setops.slt`, plan-shape test, 300-query
+  differential test (decorrelated vs SubPlan path vs brute force in Go),
+  lock test; parser round-trip cases and fuzz seeds. Benchmarks for semi
+  join vs correlated subplan (17.4 ms vs 62.2 ms), correlated scalar, UNION.
+
+### Test status
+
+- `go test -race ./...`: all pass. 52 Go test functions + 8 logic files
+  (235 records, each run with two pool sizes) + 3 fuzz targets (FuzzParse
+  fuzzed 45 s locally). `golangci-lint` v2.16.0: 0 issues.
+
+## Next steps (run 3)
 
 1. Executor speed: fewer allocations per row in scans (reuse row buffers,
-   decode only needed columns, shrink types.Value). Top-N heap is done.
-2. Overflow pages for large rows; a free list so `DROP TABLE` pages get reused.
-3. Subqueries (`IN (SELECT ...)`, scalar subqueries, `EXISTS`), `ALTER TABLE
-   ADD COLUMN` (row decoding already pads missing columns), `UNION ALL`.
+   decode only needed columns, shrink types.Value).
+2. `ALTER TABLE ADD COLUMN` (row decoding already pads missing columns),
+   a free list so `DROP TABLE` pages get reused.
+3. Add subplan costs to the outer estimate; decorrelate scalar aggregates
+   (`(SELECT SUM(...) WHERE o.c = c.id)` into a grouped left join).
 4. A `database/sql` driver and a comparison benchmark against SQLite
-   (modernc.org/sqlite, in a separate module to keep the engine dependency-free).
-5. More sqllogictest files for edge cases (NULL ordering in indexes, large
-   IN lists, deep expression nesting).
+   (separate module to keep the engine dependency-free).
+5. More logic files for edge cases (NULL ordering in indexes, large IN
+   lists, deep nesting).

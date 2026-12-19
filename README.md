@@ -20,12 +20,12 @@ Project o.id  (rows=10 cost=6.27)
 
 | Area | Implemented |
 | --- | --- |
-| SQL | `CREATE/DROP TABLE`, `CREATE [UNIQUE]/DROP INDEX`, `INSERT ... VALUES` and `INSERT ... SELECT`, `SELECT` with `WHERE`, inner/left/cross joins, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` (by expression, alias or position), `LIMIT`/`OFFSET`, `UPDATE`, `DELETE`, `BEGIN`/`COMMIT`/`ROLLBACK`, `EXPLAIN [ANALYZE]`, `ANALYZE` |
+| SQL | `CREATE/DROP TABLE`, `CREATE [UNIQUE]/DROP INDEX`, `INSERT ... VALUES` and `INSERT ... SELECT`, `SELECT` with `WHERE`, inner/left/cross joins, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` (by expression, alias or position), `LIMIT`/`OFFSET`, `UNION [ALL]`/`INTERSECT`/`EXCEPT`, subqueries (scalar, `[NOT] IN`, `[NOT] EXISTS`, correlated to any depth, in `SELECT`, `WHERE`, `HAVING`, `ORDER BY` and DML), derived tables in `FROM`, `UPDATE`, `DELETE`, `BEGIN`/`COMMIT`/`ROLLBACK`, `EXPLAIN [ANALYZE]`, `ANALYZE` |
 | Types | `INTEGER`, `REAL`, `TEXT`, `BOOLEAN`, `NULL` with three-valued logic |
 | Expressions | arithmetic with overflow checks, comparisons, `AND/OR/NOT`, `IS [NOT] NULL`, `[NOT] IN`, `[NOT] BETWEEN`, `[NOT] LIKE`, `CASE`, `CAST`, `\|\|`, scalar functions (`ABS`, `LOWER`, `UPPER`, `LENGTH`, `SUBSTR`, `TRIM`, `REPLACE`, `ROUND`, `COALESCE`, `IFNULL`, `NULLIF`, `TYPEOF`), aggregates `COUNT/SUM/AVG/MIN/MAX` with `DISTINCT` |
 | Constraints | `PRIMARY KEY` (single or composite), `UNIQUE`, `NOT NULL`, `DEFAULT` |
-| Planner | predicate pushdown (including into the preserved side of a `LEFT JOIN`), rowid point/range lookups, secondary index scans (equality prefix + range), cost-based join ordering (dynamic programming up to 10 tables, greedy beyond), hash join / index nested-loop join / nested-loop join selection, statistics from `ANALYZE` |
-| Executor | Volcano `Open/Next/Close` iterators: sequential scan, index scan, filter, project, three join operators, hash aggregate, sort and top-N, distinct, limit |
+| Planner | predicate pushdown (including into the preserved side of a `LEFT JOIN`), subquery decorrelation into semi/anti joins, rowid point/range lookups (bounds may be run-time parameters), secondary index scans (equality prefix + range), cost-based join ordering (dynamic programming up to 10 tables, greedy beyond), hash join / index nested-loop join / nested-loop join selection, statistics from `ANALYZE` |
+| Executor | Volcano `Open/Next/Close` iterators: sequential scan, index scan, filter, project, three join operators (inner, left, semi, anti), hash aggregate, sort and top-N, distinct, limit, set operations, memoized subplans |
 | Storage | 4 KiB slotless pages, B+trees with linked leaves, LRU buffer pool with pin counts |
 | Durability | redo-only WAL of page images with CRC32C framing, fsync on commit, crash recovery that replays committed transactions and ignores torn tails, checkpoints |
 | Transactions | strict two-phase locking on tables (serializable), deadlock detection on the wait-for graph, FIFO lock queues, statement-level atomicity inside transactions |
@@ -75,7 +75,8 @@ A statement goes through these steps:
    clauses split into conjuncts; each conjunct is attached to the lowest point
    in the plan where all its columns exist. Aggregates are pulled out of the
    select list, `HAVING` and `ORDER BY`, and group expressions are matched
-   structurally.
+   structurally. Subqueries are either joined into the outer query (semi and
+   anti joins) or planned as separate subplans (see below).
 4. **Physical planning**: for each base table the planner compares a
    sequential scan, a rowid lookup or range, and every usable secondary index.
    Joins are ordered by dynamic programming over subsets (left-deep, avoiding
@@ -207,6 +208,64 @@ Index ranges are allowed to be supersets: range bounds are inclusive and the
 original predicates are re-checked, while equalities an index enforces exactly
 are dropped from the filter.
 
+## Subqueries
+
+A subquery is planned one of two ways.
+
+**Decorrelation.** An `EXISTS`, `NOT EXISTS` or `IN` subquery that is a
+top-level `WHERE` conjunct, with no aggregation, `GROUP BY`, `LIMIT` or set
+operation, is joined into the outer query. Its tables are bound in a scope
+that sees the outer columns directly, its conditions that mention outer
+columns become join conditions, and the join is a **semi join** (emit the
+outer row once, at its first match) or an **anti join** (emit it only if
+nothing matches). The ordinary join planner then picks hash, index
+nested-loop or nested-loop for it:
+
+```
+sqe> EXPLAIN SELECT COUNT(*) FROM customers c
+     WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.status = 'void');
+Project COUNT(*)  (rows=1 cost=323.67)
+└─ HashAggregate aggs: COUNT(*)  (rows=1 cost=323.67)
+   └─ HashJoin anti on c.id = o.customer_id  (rows=100 cost=321.67)
+      ├─ SeqScan customers AS c  (rows=1000 cost=21.00)
+      └─ SeqScan orders AS o filter: o.status = 'void'  (rows=3333 cost=223.00)
+```
+
+`NOT IN` is deliberately *not* an anti join: if the subquery returns a NULL,
+`x NOT IN (...)` is NULL rather than true, so it stays a subplan.
+
+**SubPlans.** Everything else (scalar subqueries, subqueries under `OR` or in
+the select list, `NOT IN`, aggregating subqueries) is planned separately and
+referenced from an expression as `(SubPlan n)`. Outer columns it uses become
+parameters (`$c.id`). An uncorrelated subplan runs once per statement; `IN`
+builds a hash set of its results. A correlated one is re-run when the
+parameter values change, with results memoized per distinct parameter
+tuple. Index key ranges may hold parameters, evaluated each time the scan
+opens, so correlated lookups use indexes:
+
+```
+sqe> EXPLAIN ANALYZE SELECT c.id, (SELECT MAX(o.total) FROM orders o WHERE o.customer_id = c.id)
+     FROM customers c WHERE c.country = 'jp';
+Project c.id, (SubPlan 1)  (rows=250 cost=24.75) (actual rows=200 loops=1 time=5.12ms)
+└─ SeqScan customers AS c filter: c.country = 'jp'  (rows=250 cost=23.50) (actual rows=200 loops=1 time=258.8µs)
+SubPlan 1 (correlated on c.id)
+└─ Project MAX(o.total)  (rows=1 cost=5.83) (actual rows=200 loops=200 time=4.64ms)
+   └─ HashAggregate aggs: MAX(o.total)  (rows=1 cost=5.83) (actual rows=200 loops=200 time=4.55ms)
+      └─ IndexScan orders AS o using orders_customer (customer_id = $c.id)  (rows=10 cost=5.62) (actual rows=2000 loops=200 time=4.21ms)
+```
+
+The same mechanism lets an uncorrelated scalar subquery drive an index:
+`WHERE id = (SELECT MAX(id) FROM orders)` is a rowid lookup. Tables read only
+inside subqueries are still share-locked for the transaction, and
+`UPDATE ... SET x = (subquery)` computes every new row before writing any, so
+the subquery sees the table as of the start of the statement.
+
+Set operations (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`) evaluate left to
+right; `ORDER BY` and `LIMIT` apply to the combined result and name output
+columns by name or position. Duplicates are found by hashing the
+order-preserving key encoding of whole rows, so NULLs match each other and
+`1` matches `1.0`.
+
 ## Running it
 
 Requires Go 1.26.
@@ -255,12 +314,15 @@ go test ./internal/engine -run '^$' -bench . -benchmem           # benchmarks
 ```
 
 * **Logic tests** (`testdata/slt/*.slt`): sqllogictest-style files covering
-  DDL/DML, expressions and NULL semantics, joins, aggregates, indexes and
-  transactions. Each file runs twice, with a 1,024-page pool and with an
+  DDL/DML, expressions and NULL semantics, joins, aggregates, indexes,
+  transactions, subqueries and set operations. Each file runs twice, with a 1,024-page pool and with an
   8-page pool that forces constant eviction.
-* **Differential test**: 400 random predicates (mixed types, NULLs, ranges)
+* **Differential tests**: 400 random predicates (mixed types, NULLs, ranges)
   run against an indexed table and an identical unindexed one; results must
-  match.
+  match. 300 random `EXISTS` / `NOT EXISTS` / `IN` / `NOT IN` / correlated
+  `COUNT(*)` subqueries over NULL-heavy data run as written (decorrelated),
+  forced onto the subplan path (`... OR FALSE`), and against a brute-force
+  three-valued evaluation in Go; all three must agree.
 * **Crash tests**: an in-memory file type drops every write that was not
   fsynced. Tests commit work, leave a transaction open, "crash", recover, and
   check that exactly the committed work survived; another truncates the WAL
@@ -288,6 +350,10 @@ includes parsing, planning and execution.
 | customers ⋈ orders, `GROUP BY country` | hash join + hash aggregate | 33.6 ms | 210,097 |
 | customers ⋈ orders `WHERE c.id = ?` | rowid lookup + index NL join | 194 µs | 1,260 |
 | `ORDER BY total DESC LIMIT 10` | seq scan + top-N heap | 18.1 ms | 204,774 |
+| `EXISTS (... o.customer_id = c.id ...)` | hash semi join | 17.4 ms | 112,123 |
+| same query, kept as a correlated subplan | 1,000 index probes | 62.2 ms | 420,547 |
+| correlated `MAX(total)` per customer (250) | subplan + parameterized index scan | 30.7 ms | 213,082 |
+| `UNION` of two filtered scans | hash set operation | 19.4 ms | 193,846 |
 
 The index lookup for one customer (166 µs) is over 100 times faster than the
 sequential scan the planner would otherwise need (a full pass over the table
@@ -299,6 +365,10 @@ is about 20 ms). Two optimizations from this first round of profiling:
   exactly one extra slot for the rowid: the join went from 42.5 ms to 33.6 ms
   and allocations per join dropped from 463k to 210k.
 
+Decorrelating `EXISTS` into a semi join is 3.6 times faster than running the
+subquery once per customer, even though each of those runs is an index probe:
+one pass over `orders` beats 1,000 descents of the index plus fetches.
+
 Rows are still decoded into freshly allocated slices (about 3 allocations per
 row), which is where the remaining scan time goes.
 
@@ -309,8 +379,9 @@ row), which is where the remaining scan time goes.
 * Pages freed by `DROP TABLE` are not reused (no free list), and deleted space
   inside a tree is only reused by later inserts into the same key range.
 * Locks are per table, so writers to the same table serialize.
-* No subqueries, views, `ALTER TABLE`, outer joins other than `LEFT`, or
-  prepared statements yet.
+* No views, `ALTER TABLE`, outer joins other than `LEFT`, `LATERAL` or
+  correlated derived tables, or prepared statements yet. Subquery costs are
+  not added to the outer plan's estimates.
 
 ## Layout
 

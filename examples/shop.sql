@@ -41,3 +41,18 @@ EXPLAIN SELECT o.id, o.total FROM customers c JOIN orders o ON o.customer_id = c
 
 EXPLAIN ANALYZE
 SELECT c.country, SUM(o.total) FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY c.country;
+
+-- Customers with no voided orders: NOT EXISTS becomes an anti join.
+EXPLAIN SELECT COUNT(*) FROM customers c
+WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.status = 'void');
+
+-- Each customer's largest order: a correlated SubPlan probing orders_customer.
+EXPLAIN ANALYZE
+SELECT c.id, (SELECT MAX(o.total) FROM orders o WHERE o.customer_id = c.id) AS biggest
+FROM customers c WHERE c.country = 'jp' ORDER BY biggest DESC LIMIT 3;
+
+-- Countries that have big spenders or no orders at all.
+SELECT country FROM customers WHERE id IN (SELECT customer_id FROM orders WHERE total > 4990)
+UNION
+SELECT country FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)
+ORDER BY country;
