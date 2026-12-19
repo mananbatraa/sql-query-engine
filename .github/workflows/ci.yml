@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: Vet
+        run: go vet ./...
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.16.0
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test (race detector)
+        run: go test -race -count=1 -timeout 15m ./...
+      - name: Fuzz (short)
+        run: |
+          go test ./internal/sql -run '^$' -fuzz '^FuzzParse$' -fuzztime 30s
+          go test ./internal/btree -run '^$' -fuzz '^FuzzTreeOps$' -fuzztime 30s
+          go test ./internal/types -run '^$' -fuzz '^FuzzDecodeRow$' -fuzztime 15s
+      - name: Benchmarks (smoke)
+        run: go test ./internal/engine -run '^$' -bench . -benchtime 100x
+      - name: Demo script
+        run: go run ./cmd/sqe -f examples/shop.sql
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: [lint, test]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t sqe .
+      - name: Smoke test
+        run: |
+          docker run --rm sqe -c "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1), (2); SELECT SUM(a) FROM t;" | tee out.txt
+          grep -q '3' out.txt
