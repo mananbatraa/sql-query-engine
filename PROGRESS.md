@@ -29,6 +29,10 @@ Built the whole engine from an empty repo, standard library only (Go 1.26):
 - `internal/engine`: sessions, autocommit and explicit transactions,
   statement-level atomicity, DDL incl. transactional DDL, constraints,
   INSERT...SELECT, UPDATE/DELETE via planned target scans, live row counts.
+- WHERE conjuncts on the preserved side of a LEFT JOIN are pushed below it
+  (LEFT JOINs are planned lazily inside their region).
+- Randomized crash-recovery test (12 seeds of random transactions, tiny
+  pool, frequent checkpoints, torn data-file writes).
 - Top-N heap for ORDER BY ... LIMIT; key-buffer reuse in hash join/aggregate.
 - `cmd/sqe` REPL, `examples/shop.sql`, Dockerfile, CI (lint, race tests,
   fuzz, bench smoke, demo script, docker smoke), README with architecture,
@@ -49,6 +53,5 @@ Built the whole engine from an empty repo, standard library only (Go 1.26):
    ADD COLUMN` (row decoding already pads missing columns), `UNION ALL`.
 4. A `database/sql` driver and a comparison benchmark against SQLite
    (modernc.org/sqlite, in a separate module to keep the engine dependency-free).
-5. More planner tests (join order with 4+ tables, LEFT JOIN pushdown of
-   left-only WHERE conjuncts), sqllogictest files for edge cases, a recovery
-   fuzz test over random workloads.
+5. More sqllogictest files for edge cases (NULL ordering in indexes, large
+   IN lists, deep expression nesting).

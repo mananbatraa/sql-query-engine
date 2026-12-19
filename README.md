@@ -24,7 +24,7 @@ Project o.id  (rows=10 cost=6.27)
 | Types | `INTEGER`, `REAL`, `TEXT`, `BOOLEAN`, `NULL` with three-valued logic |
 | Expressions | arithmetic with overflow checks, comparisons, `AND/OR/NOT`, `IS [NOT] NULL`, `[NOT] IN`, `[NOT] BETWEEN`, `[NOT] LIKE`, `CASE`, `CAST`, `\|\|`, scalar functions (`ABS`, `LOWER`, `UPPER`, `LENGTH`, `SUBSTR`, `TRIM`, `REPLACE`, `ROUND`, `COALESCE`, `IFNULL`, `NULLIF`, `TYPEOF`), aggregates `COUNT/SUM/AVG/MIN/MAX` with `DISTINCT` |
 | Constraints | `PRIMARY KEY` (single or composite), `UNIQUE`, `NOT NULL`, `DEFAULT` |
-| Planner | predicate pushdown, rowid point/range lookups, secondary index scans (equality prefix + range), cost-based join ordering (dynamic programming up to 10 tables, greedy beyond), hash join / index nested-loop join / nested-loop join selection, statistics from `ANALYZE` |
+| Planner | predicate pushdown (including into the preserved side of a `LEFT JOIN`), rowid point/range lookups, secondary index scans (equality prefix + range), cost-based join ordering (dynamic programming up to 10 tables, greedy beyond), hash join / index nested-loop join / nested-loop join selection, statistics from `ANALYZE` |
 | Executor | Volcano `Open/Next/Close` iterators: sequential scan, index scan, filter, project, three join operators, hash aggregate, sort and top-N, distinct, limit |
 | Storage | 4 KiB slotless pages, B+trees with linked leaves, LRU buffer pool with pin counts |
 | Durability | redo-only WAL of page images with CRC32C framing, fsync on commit, crash recovery that replays committed transactions and ignores torn tails, checkpoints |
@@ -196,6 +196,12 @@ statuses):
 * `orders o JOIN customers c ... WHERE c.id = 5` is reordered so the single
   customer drives an index nested-loop join into `orders`; without the filter,
   the same join becomes a hash join.
+* In a four-way join of orders, customers, countries and a 3-row `notes`
+  table, `notes` drives the plan and every other table is reached by index
+  lookups, whatever order the `FROM` clause lists them in.
+* `customers c LEFT JOIN orders o ... WHERE c.id = 9 AND o.id IS NULL`: the
+  `c.id` filter is pushed below the join into a rowid lookup, while
+  `o.id IS NULL` (on the null-padded side) has to stay above it.
 
 Index ranges are allowed to be supersets: range bounds are inclusive and the
 original predicates are re-checked, while equalities an index enforces exactly
