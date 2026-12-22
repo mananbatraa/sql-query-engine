@@ -20,15 +20,24 @@ type ConstraintError struct{ Msg string }
 
 func (e *ConstraintError) Error() string { return e.Msg }
 
-func (s *Session) runInsert(ctx context.Context, t *txn, st *sql.Insert) (*Result, error) {
-	tbl, err := t.cat.Table(st.Table)
+// insertPlan is a planned INSERT.
+type insertPlan struct {
+	table     *catalog.Table
+	positions []int         // table column of each source column
+	defaults  types.Row     // for every table column
+	query     *plan.Query   // INSERT ... SELECT, or nil
+	values    [][]plan.Expr // INSERT ... VALUES
+}
+
+func planInsert(p *plan.Planner, st *sql.Insert) (*insertPlan, error) {
+	tbl, err := p.Cat.Table(st.Table)
 	if err != nil {
 		return nil, err
 	}
-	positions := make([]int, 0, len(tbl.Columns))
+	ip := &insertPlan{table: tbl, positions: make([]int, 0, len(tbl.Columns))}
 	if len(st.Columns) == 0 {
 		for i := range tbl.Columns {
-			positions = append(positions, i)
+			ip.positions = append(ip.positions, i)
 		}
 	} else {
 		seen := map[int]bool{}
@@ -41,63 +50,85 @@ func (s *Session) runInsert(ctx context.Context, t *txn, st *sql.Insert) (*Resul
 				return nil, fmt.Errorf("column %q specified more than once", name)
 			}
 			seen[i] = true
-			positions = append(positions, i)
+			ip.positions = append(ip.positions, i)
 		}
 	}
-	ectx := s.execCtx(ctx, t)
-	p := s.planner(t, ectx)
-	var source []types.Row
 	if st.Select != nil {
-		q, err := p.PlanSelect(st.Select)
-		if err != nil {
+		if ip.query, err = p.PlanSelect(st.Select); err != nil {
 			return nil, err
 		}
-		if len(q.Names) != len(positions) {
-			return nil, fmt.Errorf("INSERT has %d target columns but SELECT returns %d", len(positions), len(q.Names))
-		}
-		it, err := exec.Build(ectx, q.Root)
-		if err != nil {
-			return nil, err
-		}
-		if source, err = exec.Run(it); err != nil {
-			return nil, err
-		}
-	} else {
-		for _, exprs := range st.Rows {
-			if len(exprs) != len(positions) {
-				return nil, fmt.Errorf("INSERT has %d target columns but %d values", len(positions), len(exprs))
-			}
-			row := make(types.Row, len(exprs))
-			for i, e := range exprs {
-				if row[i], err = p.EvalConst(e); err != nil {
-					return nil, err
-				}
-			}
-			source = append(source, row)
+		if len(ip.query.Names) != len(ip.positions) {
+			return nil, fmt.Errorf("INSERT has %d target columns but SELECT returns %d", len(ip.positions), len(ip.query.Names))
 		}
 	}
-	defaults, err := s.defaults(p, tbl)
+	for _, exprs := range st.Rows {
+		if len(exprs) != len(ip.positions) {
+			return nil, fmt.Errorf("INSERT has %d target columns but %d values", len(ip.positions), len(exprs))
+		}
+		row := make([]plan.Expr, len(exprs))
+		for i, e := range exprs {
+			if row[i], err = p.BindConst(e); err != nil {
+				return nil, err
+			}
+		}
+		ip.values = append(ip.values, row)
+	}
+	ip.defaults, err = defaults(p, tbl)
+	return ip, err
+}
+
+// source computes the rows to insert.
+func (ip *insertPlan) source(ectx *exec.Ctx) ([]types.Row, error) {
+	if ip.query != nil {
+		it, err := exec.Build(ectx, ip.query.Root)
+		if err != nil {
+			return nil, err
+		}
+		return exec.Run(it)
+	}
+	rows := make([]types.Row, len(ip.values))
+	for r, exprs := range ip.values {
+		rows[r] = make(types.Row, len(exprs))
+		for i, e := range exprs {
+			var err error
+			if rows[r][i], err = plan.EvalConstant(e); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return rows, nil
+}
+
+func (s *Session) runInsert(ctx context.Context, t *txn, st *sql.Insert, ps *Stmt) (*Result, error) {
+	sp, err := s.planFor(t, st, ps)
 	if err != nil {
 		return nil, err
 	}
+	ip := sp.insert
+	ectx := s.execCtx(ctx, t)
+	defer exec.AttachSubqueries(ectx, sp.subplans)()
+	source, err := ip.source(ectx)
+	if err != nil {
+		return nil, err
+	}
+	n := int64(len(source))
+	res := &Result{RowsAffected: n, Tag: fmt.Sprintf("INSERT %d", n)}
 	for _, src := range source {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		row := make(types.Row, len(tbl.Columns))
-		copy(row, defaults)
-		for i, pos := range positions {
+		row := ip.defaults.Clone()
+		for i, pos := range ip.positions {
 			row[pos] = src[i]
 		}
-		if err := s.insertRow(t, tbl, row, nil); err != nil {
+		if res.LastInsertID, err = s.insertRow(t, ip.table, row, nil); err != nil {
 			return nil, err
 		}
 	}
-	n := int64(len(source))
-	return &Result{RowsAffected: n, Tag: fmt.Sprintf("INSERT %d", n)}, nil
+	return res, nil
 }
 
-func (s *Session) defaults(p *plan.Planner, tbl *catalog.Table) (types.Row, error) {
+func defaults(p *plan.Planner, tbl *catalog.Table) (types.Row, error) {
 	row := make(types.Row, len(tbl.Columns))
 	for i, c := range tbl.Columns {
 		if c.Default == "" {
@@ -163,10 +194,10 @@ func (s *Session) noteRowID(t *txn, tbl *catalog.Table, id int64) {
 
 // insertRow validates and stores one row and its index entries. fixedRowID,
 // if non-nil, is the rowid to use for a table without an INTEGER PRIMARY KEY
-// (UPDATE keeps rowids stable).
-func (s *Session) insertRow(t *txn, tbl *catalog.Table, row types.Row, fixedRowID *int64) error {
+// (UPDATE keeps rowids stable). It returns the row's rowid.
+func (s *Session) insertRow(t *txn, tbl *catalog.Table, row types.Row, fixedRowID *int64) (int64, error) {
 	if err := prepareRow(tbl, row); err != nil {
-		return err
+		return 0, err
 	}
 	var rowid int64
 	switch {
@@ -178,7 +209,7 @@ func (s *Session) insertRow(t *txn, tbl *catalog.Table, row types.Row, fixedRowI
 	default:
 		id, err := s.allocRowID(t, tbl)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		rowid = id
 		if tbl.RowIDCol >= 0 {
@@ -188,7 +219,7 @@ func (s *Session) insertRow(t *txn, tbl *catalog.Table, row types.Row, fixedRowI
 	indexes := t.cat.TableIndexes(tbl.Name)
 	for _, ix := range indexes {
 		if err := checkUnique(t, tbl, ix, row, rowid); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	err := btree.Open(t.st, tbl.Root).Insert(types.RowIDKey(rowid), types.EncodeRow(nil, row))
@@ -198,22 +229,22 @@ func (s *Session) insertRow(t *txn, tbl *catalog.Table, row types.Row, fixedRowI
 		if tbl.RowIDCol >= 0 {
 			col = tbl.Columns[tbl.RowIDCol].Name
 		}
-		return &ConstraintError{fmt.Sprintf("PRIMARY KEY constraint failed: %s.%s = %d", tbl.Name, col, rowid)}
+		return 0, &ConstraintError{fmt.Sprintf("PRIMARY KEY constraint failed: %s.%s = %d", tbl.Name, col, rowid)}
 	case errors.Is(err, btree.ErrTooLarge):
-		return fmt.Errorf("row too large: encoded rows are limited to about %d bytes", btree.MaxCellSize-8)
+		return 0, fmt.Errorf("row too large: encoded rows are limited to about %d bytes", btree.MaxCellSize-8)
 	case err != nil:
-		return err
+		return 0, err
 	}
 	for _, ix := range indexes {
 		if err := btree.Open(t.st, ix.Root).Insert(exec.IndexKey(ix, row, rowid), nil); err != nil {
 			if errors.Is(err, btree.ErrTooLarge) {
-				return fmt.Errorf("index %s: key too large (max %d bytes)", ix.Name, btree.MaxKeySize)
+				return 0, fmt.Errorf("index %s: key too large (max %d bytes)", ix.Name, btree.MaxKeySize)
 			}
-			return err
+			return 0, err
 		}
 	}
 	t.stmtDelta[tbl.Name]++
-	return nil
+	return rowid, nil
 }
 
 func checkUnique(t *txn, tbl *catalog.Table, ix *catalog.Index, row types.Row, rowid int64) error {
@@ -281,55 +312,23 @@ func (s *Session) deleteRow(t *txn, tbl *catalog.Table, row types.Row) error {
 	return nil
 }
 
-// targetRows materializes the rows an UPDATE or DELETE affects before
-// changing anything (avoids the Halloween problem).
-func (s *Session) targetRows(ctx context.Context, t *txn, table string, where sql.Expr) (*plan.Target, []types.Row, error) {
-	ectx := s.execCtx(ctx, t)
-	tg, err := s.planner(t, ectx).PlanTarget(table, where)
-	if err != nil {
-		return nil, nil, err
-	}
-	it, err := exec.Build(ectx, tg.Node)
-	if err != nil {
-		return nil, nil, err
-	}
-	rows, err := exec.Run(it)
-	return tg, rows, err
+// updatePlan is a planned UPDATE.
+type updatePlan struct {
+	target *plan.Target
+	sets   []assignment
 }
 
-func (s *Session) runDelete(ctx context.Context, t *txn, st *sql.Delete) (*Result, error) {
-	tbl, err := t.cat.Table(st.Table)
-	if err != nil {
-		return nil, err
-	}
-	_, rows, err := s.targetRows(ctx, t, st.Table, st.Where)
-	if err != nil {
-		return nil, err
-	}
-	for _, r := range rows {
-		if err := s.deleteRow(t, tbl, r); err != nil {
-			return nil, err
-		}
-	}
-	n := int64(len(rows))
-	return &Result{RowsAffected: n, Tag: fmt.Sprintf("DELETE %d", n)}, nil
+type assignment struct {
+	col   int
+	value plan.Expr // over the target's layout
 }
 
-func (s *Session) runUpdate(ctx context.Context, t *txn, st *sql.Update) (*Result, error) {
-	tbl, err := t.cat.Table(st.Table)
+func planUpdate(p *plan.Planner, st *sql.Update) (*updatePlan, error) {
+	tg, err := p.PlanTarget(st.Table, st.Where)
 	if err != nil {
 		return nil, err
 	}
-	tg, rows, err := s.targetRows(ctx, t, st.Table, st.Where)
-	if err != nil {
-		return nil, err
-	}
-	layout := tg.Layout()
-	type set struct {
-		col int
-		ev  plan.Evaluator
-	}
-	var sets []set
+	up, tbl := &updatePlan{target: tg}, tg.Access.Table
 	seen := map[int]bool{}
 	for _, a := range st.Set {
 		col := tbl.ColumnIndex(a.Column)
@@ -344,11 +343,71 @@ func (s *Session) runUpdate(ctx context.Context, t *txn, st *sql.Update) (*Resul
 		if err != nil {
 			return nil, err
 		}
-		ev, err := plan.Compile(e, layout)
-		if err != nil {
+		up.sets = append(up.sets, assignment{col, e})
+	}
+	return up, nil
+}
+
+// deletePlan is a planned DELETE.
+type deletePlan struct{ target *plan.Target }
+
+func planDelete(p *plan.Planner, st *sql.Delete) (*deletePlan, error) {
+	tg, err := p.PlanTarget(st.Table, st.Where)
+	if err != nil {
+		return nil, err
+	}
+	return &deletePlan{tg}, nil
+}
+
+// targetRows materializes the rows an UPDATE or DELETE affects before
+// changing anything (avoids the Halloween problem).
+func targetRows(ectx *exec.Ctx, tg *plan.Target) ([]types.Row, error) {
+	it, err := exec.Build(ectx, tg.Node)
+	if err != nil {
+		return nil, err
+	}
+	return exec.Run(it)
+}
+
+func (s *Session) runDelete(ctx context.Context, t *txn, st *sql.Delete, ps *Stmt) (*Result, error) {
+	sp, err := s.planFor(t, st, ps)
+	if err != nil {
+		return nil, err
+	}
+	ectx := s.execCtx(ctx, t)
+	defer exec.AttachSubqueries(ectx, sp.subplans)()
+	rows, err := targetRows(ectx, sp.del.target)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		if err := s.deleteRow(t, sp.del.target.Access.Table, r); err != nil {
 			return nil, err
 		}
-		sets = append(sets, set{col, ev})
+	}
+	n := int64(len(rows))
+	return &Result{RowsAffected: n, Tag: fmt.Sprintf("DELETE %d", n)}, nil
+}
+
+func (s *Session) runUpdate(ctx context.Context, t *txn, st *sql.Update, ps *Stmt) (*Result, error) {
+	sp, err := s.planFor(t, st, ps)
+	if err != nil {
+		return nil, err
+	}
+	tg := sp.update.target
+	tbl := tg.Access.Table
+	ectx := s.execCtx(ctx, t)
+	defer exec.AttachSubqueries(ectx, sp.subplans)()
+	rows, err := targetRows(ectx, tg)
+	if err != nil {
+		return nil, err
+	}
+	layout := tg.Layout()
+	sets := make([]plan.Evaluator, len(sp.update.sets))
+	for i, a := range sp.update.sets {
+		if sets[i], err = plan.Compile(a.value, layout); err != nil {
+			return nil, err
+		}
 	}
 	// Compute every new row before writing any, so subqueries in SET see the
 	// table as it was when the statement started.
@@ -359,8 +418,8 @@ func (s *Session) runUpdate(ctx context.Context, t *txn, st *sql.Update) (*Resul
 		}
 		nw := make(types.Row, len(tbl.Columns))
 		copy(nw, old[:len(tbl.Columns)])
-		for _, a := range sets {
-			if nw[a.col], err = a.ev(old); err != nil {
+		for j, a := range sp.update.sets {
+			if nw[a.col], err = sets[j](old); err != nil {
 				return nil, err
 			}
 		}
@@ -375,7 +434,7 @@ func (s *Session) runUpdate(ctx context.Context, t *txn, st *sql.Update) (*Resul
 			return nil, err
 		}
 		rowid := old[len(old)-1].I
-		if err := s.insertRow(t, tbl, nw, &rowid); err != nil {
+		if _, err := s.insertRow(t, tbl, nw, &rowid); err != nil {
 			return nil, err
 		}
 	}

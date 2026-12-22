@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mananbatraa/sql-query-engine/internal/btree"
@@ -44,6 +45,8 @@ type DB struct {
 	mu        sync.Mutex
 	cat       *catalog.Catalog
 	rowCounts map[string]int64 // committed row counts, filled lazily
+
+	plansBuilt, planReuses atomic.Uint64
 }
 
 // Open opens or creates a database file. The WAL lives next to it with a
@@ -130,6 +133,9 @@ type Result struct {
 	Columns      []string
 	Rows         []types.Row
 	RowsAffected int64
+	// LastInsertID is the rowid of the last row an INSERT added (the value of
+	// its INTEGER PRIMARY KEY, if the table has one).
+	LastInsertID int64
 	// Tag summarizes the statement, e.g. "INSERT 3" or "CREATE TABLE".
 	Tag string
 }
@@ -137,13 +143,15 @@ type Result struct {
 // Session is a connection: a sequence of statements with at most one open
 // explicit transaction. A session is not safe for concurrent use.
 type Session struct {
-	db *DB
-	tx *txn
+	db    *DB
+	tx    *txn
+	stmts stmtCache
 }
 
 type txn struct {
 	st       *storage.Tx
 	explicit bool
+	readOnly bool
 	// ddl marks transactions that changed the catalog; on rollback the
 	// in-memory catalog is reloaded.
 	ddl        bool
@@ -244,14 +252,30 @@ func (s *Session) finish(t *txn, commit bool) error {
 	return err
 }
 
+// Begin opens an explicit transaction, like BEGIN. A read-only one rejects
+// every statement that could write.
+func (s *Session) Begin(readOnly bool) error {
+	if s.tx != nil {
+		return errors.New("a transaction is already in progress")
+	}
+	s.tx = s.begin(true)
+	s.tx.readOnly = readOnly
+	return nil
+}
+
 // ExecStatement runs one parsed statement.
 func (s *Session) ExecStatement(ctx context.Context, st sql.Statement) (*Result, error) {
+	return s.execStatement(ctx, st, nil)
+}
+
+// execStatement runs one statement; ps is the prepared statement it belongs
+// to, or nil.
+func (s *Session) execStatement(ctx context.Context, st sql.Statement, ps *Stmt) (*Result, error) {
 	switch st.(type) {
 	case *sql.Begin:
-		if s.tx != nil {
-			return nil, errors.New("a transaction is already in progress")
+		if err := s.Begin(false); err != nil {
+			return nil, err
 		}
-		s.tx = s.begin(true)
 		return &Result{Tag: "BEGIN"}, nil
 	case *sql.Commit:
 		if s.tx == nil {
@@ -286,7 +310,7 @@ func (s *Session) ExecStatement(ctx context.Context, st sql.Statement) (*Result,
 	}
 	t.stmtDelta = map[string]int64{}
 	t.stmtIsDDL = false
-	res, err := s.run(ctx, t, st)
+	res, err := s.run(ctx, t, st, ps)
 	if err != nil {
 		if auto {
 			_ = s.finish(t, false)
@@ -359,14 +383,6 @@ func (s *Session) lockFor(ctx context.Context, t *txn, catMode lock.Mode, read, 
 // Statement dispatch
 // ---------------------------------------------------------------------------
 
-// planner returns a planner for one statement. Subqueries it plans run in
-// ectx.
-func (s *Session) planner(t *txn, ectx *exec.Ctx) *plan.Planner {
-	p := plan.New(t.cat, &rowCounter{s: s, t: t})
-	p.OnSubplan = func(sp *plan.SubPlan) { exec.AttachSubquery(ectx, sp) }
-	return p
-}
-
 func (s *Session) execCtx(ctx context.Context, t *txn) *exec.Ctx {
 	return &exec.Ctx{Tx: t.st, Interrupt: interrupt(ctx)}
 }
@@ -380,28 +396,35 @@ func explainWithSubplans(root plan.Node, subs []*plan.SubPlan, annotate func(pla
 	return text
 }
 
-func (s *Session) run(ctx context.Context, t *txn, st sql.Statement) (*Result, error) {
+func (s *Session) run(ctx context.Context, t *txn, st sql.Statement, ps *Stmt) (*Result, error) {
+	if t.readOnly {
+		switch st.(type) {
+		case *sql.Select, *sql.Explain:
+		default:
+			return nil, ErrReadOnly
+		}
+	}
 	switch st := st.(type) {
 	case *sql.Select:
 		if err := s.lockFor(ctx, t, lock.Shared, sql.TablesRead(st), nil); err != nil {
 			return nil, err
 		}
-		return s.runSelect(ctx, t, st)
+		return s.runSelect(ctx, t, st, ps)
 	case *sql.Insert:
 		if err := s.lockFor(ctx, t, lock.Shared, sql.TablesRead(st), []string{st.Table}); err != nil {
 			return nil, err
 		}
-		return s.runInsert(ctx, t, st)
+		return s.runInsert(ctx, t, st, ps)
 	case *sql.Update:
 		if err := s.lockFor(ctx, t, lock.Shared, sql.TablesRead(st), []string{st.Table}); err != nil {
 			return nil, err
 		}
-		return s.runUpdate(ctx, t, st)
+		return s.runUpdate(ctx, t, st, ps)
 	case *sql.Delete:
 		if err := s.lockFor(ctx, t, lock.Shared, sql.TablesRead(st), []string{st.Table}); err != nil {
 			return nil, err
 		}
-		return s.runDelete(ctx, t, st)
+		return s.runDelete(ctx, t, st, ps)
 	case *sql.CreateTable, *sql.DropTable, *sql.AlterTable, *sql.CreateIndex, *sql.DropIndex, *sql.Analyze:
 		// DDL takes the catalog exclusively, which excludes every other
 		// statement (they all hold the catalog shared).
@@ -412,7 +435,7 @@ func (s *Session) run(ctx context.Context, t *txn, st sql.Statement) (*Result, e
 		t.ddl = true
 		return s.runDDL(ctx, t, st)
 	case *sql.Explain:
-		return s.runExplain(ctx, t, st)
+		return s.runExplain(ctx, t, st, ps)
 	}
 	return nil, fmt.Errorf("unsupported statement %T", st)
 }
@@ -421,13 +444,14 @@ func interrupt(ctx context.Context) func() error {
 	return ctx.Err
 }
 
-func (s *Session) runSelect(ctx context.Context, t *txn, st *sql.Select) (*Result, error) {
-	ectx := s.execCtx(ctx, t)
-	q, err := s.planner(t, ectx).PlanSelect(st)
+func (s *Session) runSelect(ctx context.Context, t *txn, st *sql.Select, ps *Stmt) (*Result, error) {
+	sp, err := s.planFor(t, st, ps)
 	if err != nil {
 		return nil, err
 	}
-	it, err := exec.Build(ectx, q.Root)
+	ectx := s.execCtx(ctx, t)
+	defer exec.AttachSubqueries(ectx, sp.subplans)()
+	it, err := exec.Build(ectx, sp.query.Root)
 	if err != nil {
 		return nil, err
 	}
@@ -435,19 +459,25 @@ func (s *Session) runSelect(ctx context.Context, t *txn, st *sql.Select) (*Resul
 	if err != nil {
 		return nil, err
 	}
-	return &Result{Columns: q.Names, Rows: rows, Tag: fmt.Sprintf("SELECT %d", len(rows))}, nil
+	// Names are copied: the plan may outlive this result.
+	return &Result{Columns: slices.Clone(sp.query.Names), Rows: rows, Tag: fmt.Sprintf("SELECT %d", len(rows))}, nil
 }
 
-func (s *Session) runExplain(ctx context.Context, t *txn, st *sql.Explain) (*Result, error) {
+func (s *Session) runExplain(ctx context.Context, t *txn, st *sql.Explain, ps *Stmt) (*Result, error) {
 	var text string
+	newPlanner := func() *plan.Planner {
+		p := plan.New(t.cat, &rowCounter{s: s, t: t})
+		if ps != nil {
+			p.Params = &ps.params
+		}
+		return p
+	}
 	switch inner := st.Stmt.(type) {
 	case *sql.Select:
 		if err := s.lockFor(ctx, t, lock.Shared, sql.TablesRead(inner), nil); err != nil {
 			return nil, err
 		}
-		ectx := s.execCtx(ctx, t)
-		ectx.Analyze = st.Analyze
-		p := s.planner(t, ectx)
+		p := newPlanner()
 		q, err := p.PlanSelect(inner)
 		if err != nil {
 			return nil, err
@@ -456,6 +486,9 @@ func (s *Session) runExplain(ctx context.Context, t *txn, st *sql.Explain) (*Res
 			text = explainWithSubplans(q.Root, p.Subplans, nil)
 			break
 		}
+		ectx := s.execCtx(ctx, t)
+		ectx.Analyze = true
+		defer exec.AttachSubqueries(ectx, p.Subplans)()
 		it, err := exec.Build(ectx, q.Root)
 		if err != nil {
 			return nil, err
@@ -488,7 +521,7 @@ func (s *Session) runExplain(ctx context.Context, t *txn, st *sql.Explain) (*Res
 		if err := s.lockFor(ctx, t, lock.Shared, append(sql.TablesRead(inner), table), nil); err != nil {
 			return nil, err
 		}
-		p := s.planner(t, s.execCtx(ctx, t))
+		p := newPlanner()
 		tg, err := p.PlanTarget(table, where)
 		if err != nil {
 			return nil, err
@@ -503,7 +536,7 @@ func (s *Session) runExplain(ctx context.Context, t *txn, st *sql.Explain) (*Res
 			if err := s.lockFor(ctx, t, lock.Shared, sql.TablesRead(inner), nil); err != nil {
 				return nil, err
 			}
-			p := s.planner(t, s.execCtx(ctx, t))
+			p := newPlanner()
 			q, err := p.PlanSelect(inner.Select)
 			if err != nil {
 				return nil, err
@@ -536,35 +569,30 @@ func fmtDuration(d time.Duration) string {
 	return d.Round(time.Millisecond).String()
 }
 
-// rowCounter feeds live row counts to the planner: the committed count (from
-// a lazy full count the first time a table is planned) plus this
-// transaction's own uncommitted changes.
-type rowCounter struct {
-	s *Session
-	t *txn
+// cachedRowCount returns a table's committed row count plus this
+// transaction's own uncommitted changes, if it has been counted before.
+func (s *Session) cachedRowCount(t *txn, table string) (int64, bool) {
+	s.db.mu.Lock()
+	n, ok := s.db.rowCounts[table]
+	s.db.mu.Unlock()
+	return n + t.delta[table] + t.stmtDelta[table], ok
 }
 
-func (r *rowCounter) RowCount(tbl *catalog.Table) (int64, error) {
-	db := r.s.db
-	own := r.t.delta[tbl.Name] + r.t.stmtDelta[tbl.Name]
-	db.mu.Lock()
-	n, ok := db.rowCounts[tbl.Name]
-	db.mu.Unlock()
-	if ok {
-		return n + own, nil
-	}
+// countRows counts a table's rows by scanning it, and remembers the result
+// unless the table was changed by DDL in this transaction.
+func (s *Session) countRows(t *txn, tbl *catalog.Table) (int64, error) {
 	var count int64
-	c := btree.Open(r.t.st, tbl.Root).First()
+	c := btree.Open(t.st, tbl.Root).First()
 	for ; c.Valid(); c.Next() {
 		count++
 	}
 	if err := c.Err(); err != nil {
 		return 0, err
 	}
-	if !r.t.ddlTables[tbl.Name] {
-		db.mu.Lock()
-		db.rowCounts[tbl.Name] = count - own
-		db.mu.Unlock()
+	if !t.ddlTables[tbl.Name] {
+		s.db.mu.Lock()
+		s.db.rowCounts[tbl.Name] = count - t.delta[tbl.Name] - t.stmtDelta[tbl.Name]
+		s.db.mu.Unlock()
 	}
 	return count, nil
 }

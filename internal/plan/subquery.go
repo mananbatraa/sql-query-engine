@@ -176,9 +176,6 @@ func (p *Planner) bindSubquery(sc *scope, kind SubqueryKind, x Expr, sel *sql.Se
 		return nil, fmt.Errorf("subquery must return only one column, not %d", len(q.Names))
 	}
 	sp.Root, sp.Params, sp.ParamNames = q.Root, corr.cells, corr.names
-	if p.OnSubplan != nil {
-		p.OnSubplan(sp)
-	}
 	return &Subquery{Kind: kind, X: x, Not: not, Corr: corr.corr, Plan: sp}, nil
 }
 

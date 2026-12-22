@@ -20,12 +20,13 @@ type Planner struct {
 	Cat   *catalog.Catalog
 	Stats StatsSource
 
-	// Subplans lists every subquery planned as a SubPlan, outermost first;
-	// the executor attaches runners to them.
+	// Params is where the statement's bind parameters read their values.
+	// Without it, parameters are an error.
+	Params *ParamSet
+
+	// Subplans lists every subquery planned as a SubPlan, outermost first.
+	// The executor attaches runners to them before the plan runs.
 	Subplans []*SubPlan
-	// OnSubplan, if set, is called for each SubPlan once it is planned (the
-	// engine attaches the executor's runner here).
-	OnSubplan func(*SubPlan)
 
 	next   ColID
 	origin map[ColID]colOrigin
@@ -161,6 +162,11 @@ func (p *Planner) bind(sc *scope, e sql.Expr, allowAgg bool) (Expr, error) {
 	switch e := e.(type) {
 	case *sql.Literal:
 		return &Const{e.Value}, nil
+	case *sql.Param:
+		if p.Params == nil {
+			return nil, fmt.Errorf("no value bound to parameter %s", e)
+		}
+		return &Param{N: e.N, Set: p.Params}, nil
 	case *sql.ColumnRef:
 		return p.lookup(sc, e)
 	case *sql.Subquery:

@@ -146,7 +146,14 @@ func build(ctx *Ctx, n plan.Node) (Iterator, error) {
 			}
 			desc[i] = k.Desc
 		}
-		return &sortIter{in: in, keys: keys, desc: desc, topN: n.TopN}, nil
+		s := &sortIter{in: in, keys: keys, desc: desc}
+		if s.limit, err = compileOpt(n.Limit, plan.Layout{}); err != nil {
+			return nil, err
+		}
+		if s.offset, err = compileOpt(n.Offset, plan.Layout{}); err != nil {
+			return nil, err
+		}
+		return s, nil
 	case *plan.Distinct:
 		in, err := Build(ctx, n.Input)
 		if err != nil {
@@ -168,7 +175,14 @@ func build(ctx *Ctx, n plan.Node) (Iterator, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &limitIter{in: in, limit: n.Limit, offset: n.Offset}, nil
+		l := &limitIter{in: in}
+		if l.limitExpr, err = compileOpt(n.Limit, plan.Layout{}); err != nil {
+			return nil, err
+		}
+		if l.offsetExpr, err = compileOpt(n.Offset, plan.Layout{}); err != nil {
+			return nil, err
+		}
+		return l, nil
 	}
 	return nil, fmt.Errorf("exec: unsupported plan node %T", n)
 }
@@ -552,13 +566,36 @@ func (p *projectIter) Next() (types.Row, error) {
 }
 func (p *projectIter) Close() error { return p.in.Close() }
 
-type limitIter struct {
-	in            Iterator
-	limit, offset int64
-	seen, emitted int64
+// rowCount evaluates a LIMIT or OFFSET, returning unset if there is none.
+func rowCount(ev plan.Evaluator, what string, unset int64) (int64, error) {
+	if ev == nil {
+		return unset, nil
+	}
+	v, err := ev(nil)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", what, err)
+	}
+	return plan.RowCount(v, what)
 }
 
-func (l *limitIter) Open() error { l.seen, l.emitted = 0, 0; return l.in.Open() }
+type limitIter struct {
+	in                    Iterator
+	limitExpr, offsetExpr plan.Evaluator
+	limit, offset         int64 // evaluated at Open; limit < 0: none
+	seen, emitted         int64
+}
+
+func (l *limitIter) Open() error {
+	l.seen, l.emitted = 0, 0
+	var err error
+	if l.limit, err = rowCount(l.limitExpr, "LIMIT", -1); err != nil {
+		return err
+	}
+	if l.offset, err = rowCount(l.offsetExpr, "OFFSET", 0); err != nil {
+		return err
+	}
+	return l.in.Open()
+}
 func (l *limitIter) Next() (types.Row, error) {
 	for {
 		if l.limit >= 0 && l.emitted >= l.limit {
@@ -600,12 +637,13 @@ func (d *distinctIter) Next() (types.Row, error) {
 func (d *distinctIter) Close() error { return d.in.Close() }
 
 type sortIter struct {
-	in   Iterator
-	keys []plan.Evaluator
-	desc []bool
-	topN int64 // < 0: sort everything
-	rows []sortRow
-	i    int
+	in            Iterator
+	keys          []plan.Evaluator
+	desc          []bool
+	limit, offset plan.Evaluator
+	topN          int64 // evaluated at Open; < 0: sort everything
+	rows          []sortRow
+	i             int
 }
 
 type sortRow struct {
@@ -659,6 +697,18 @@ func (s *sortIter) down(i int) {
 
 func (s *sortIter) Open() error {
 	s.rows, s.i = nil, 0
+	limit, err := rowCount(s.limit, "LIMIT", -1)
+	if err != nil {
+		return err
+	}
+	offset, err := rowCount(s.offset, "OFFSET", 0)
+	if err != nil {
+		return err
+	}
+	s.topN = -1
+	if limit >= 0 && limit <= math.MaxInt64-offset {
+		s.topN = limit + offset
+	}
 	if err := s.in.Open(); err != nil {
 		return err
 	}

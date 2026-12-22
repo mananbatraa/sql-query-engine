@@ -72,6 +72,47 @@ func BenchmarkPointLookupPK(b *testing.B) {
 	}
 }
 
+// The prepared benchmarks repeat a query with new parameter values, reusing
+// its plan; the literal ones above parse and plan every time.
+
+func BenchmarkPointLookupPKPrepared(b *testing.B) {
+	_, s := benchDB(b, 50000)
+	st := prepare(b, s, "SELECT total FROM orders WHERE id = ?")
+	b.ResetTimer()
+	for i := range b.N {
+		run(b, st, 1+i%50000)
+	}
+}
+
+func BenchmarkIndexJoinSelectivePrepared(b *testing.B) {
+	_, s := benchDB(b, 50000)
+	st := prepare(b, s, "SELECT o.id FROM customers c JOIN orders o ON o.customer_id = c.id WHERE c.id = ?")
+	b.ResetTimer()
+	for i := range b.N {
+		run(b, st, 1+i%1000)
+	}
+}
+
+func BenchmarkInsertBatchedPrepared(b *testing.B) {
+	db, err := Open(filepath.Join(b.TempDir(), "bench.db"), Options{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	s := db.NewSession()
+	mustExec(b, s, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, n INTEGER); CREATE INDEX t_n ON t (n)")
+	st := prepare(b, s, "INSERT INTO t VALUES (?, ?, ?)")
+	b.ResetTimer()
+	mustExec(b, s, "BEGIN")
+	for i := range b.N {
+		run(b, st, i, "value", i%997)
+		if i%1000 == 999 {
+			mustExec(b, s, "COMMIT; BEGIN")
+		}
+	}
+	mustExec(b, s, "COMMIT")
+}
+
 func BenchmarkSecondaryIndexLookup(b *testing.B) {
 	_, s := benchDB(b, 50000)
 	b.ResetTimer()

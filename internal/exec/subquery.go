@@ -6,10 +6,24 @@ import (
 	"github.com/mananbatraa/sql-query-engine/internal/types"
 )
 
-// AttachSubquery gives a SubPlan a runner that executes it in ctx. The
+// AttachSubqueries prepares the SubPlans of a plan for one execution in ctx.
+// The caller runs release when done, so that a plan kept for reuse does not
+// hold on to the transaction and the rows of its last run.
+func AttachSubqueries(ctx *Ctx, subs []*plan.SubPlan) (release func()) {
+	for _, sp := range subs {
+		attachSubquery(ctx, sp)
+	}
+	return func() {
+		for _, sp := range subs {
+			sp.Run = nil
+		}
+	}
+}
+
+// attachSubquery gives a SubPlan a runner that executes it in ctx. The
 // SubPlan's iterator tree is built once and re-opened for every run, so
 // EXPLAIN ANALYZE reports its loops.
-func AttachSubquery(ctx *Ctx, sp *plan.SubPlan) {
+func attachSubquery(ctx *Ctx, sp *plan.SubPlan) {
 	var it Iterator
 	sp.Run = func(root plan.Node) (plan.RowIter, error) {
 		if it == nil {

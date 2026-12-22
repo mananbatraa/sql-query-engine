@@ -2,6 +2,8 @@ package plan
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/mananbatraa/sql-query-engine/internal/catalog"
@@ -135,24 +137,25 @@ type (
 		GroupBy []Expr
 		Aggs    []*AggCall
 	}
-	// Sort orders rows. With TopN >= 0 only the first TopN rows in order
-	// are kept, using a bounded heap instead of sorting everything.
+	// Sort orders rows. With a Limit, only the first Offset+Limit rows in
+	// order are kept, using a bounded heap instead of sorting everything.
 	Sort struct {
 		base
-		Input Node
-		Keys  []SortKey
-		TopN  int64
+		Input         Node
+		Keys          []SortKey
+		Limit, Offset Expr
 	}
 	// Distinct removes duplicate rows.
 	Distinct struct {
 		base
 		Input Node
 	}
-	// Limit applies LIMIT/OFFSET. Limit < 0 means no limit.
+	// Limit applies LIMIT/OFFSET; either may be nil. They are constant
+	// expressions evaluated when the plan opens.
 	Limit struct {
 		base
 		Input         Node
-		Limit, Offset int64
+		Limit, Offset Expr
 	}
 )
 
@@ -270,21 +273,34 @@ func (n *Sort) Describe() string {
 			keys[i] += " DESC"
 		}
 	}
-	if n.TopN >= 0 {
-		return fmt.Sprintf("TopN %d by %s", n.TopN, strings.Join(keys, ", "))
+	if n.Limit != nil {
+		return fmt.Sprintf("TopN %s by %s", n.keep(), strings.Join(keys, ", "))
 	}
 	return "Sort " + strings.Join(keys, ", ")
+}
+
+// keep renders how many rows a top-N sort keeps.
+func (n *Sort) keep() string {
+	if n.Offset == nil {
+		return n.Limit.String()
+	}
+	l, ok1 := n.Limit.(*Const)
+	o, ok2 := n.Offset.(*Const)
+	if ok1 && ok2 && l.V.I <= math.MaxInt64-o.V.I {
+		return strconv.FormatInt(l.V.I+o.V.I, 10)
+	}
+	return n.Limit.String() + " + " + n.Offset.String()
 }
 
 func (n *Distinct) Describe() string { return "Distinct" }
 
 func (n *Limit) Describe() string {
 	s := "Limit"
-	if n.Limit >= 0 {
-		s += fmt.Sprintf(" %d", n.Limit)
+	if n.Limit != nil {
+		s += " " + n.Limit.String()
 	}
-	if n.Offset > 0 {
-		s += fmt.Sprintf(" offset %d", n.Offset)
+	if c, ok := n.Offset.(*Const); n.Offset != nil && (!ok || c.V.I > 0) {
+		s += " offset " + n.Offset.String()
 	}
 	return s
 }

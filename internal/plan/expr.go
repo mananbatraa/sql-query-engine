@@ -6,6 +6,7 @@
 package plan
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/mananbatraa/sql-query-engine/internal/types"
@@ -18,6 +19,10 @@ type ColID int
 // Expr is a bound scalar expression.
 type Expr interface{ String() string }
 
+// ParamSet holds the values bound to a statement's parameters for the current
+// execution.
+type ParamSet struct{ Values []types.Value }
+
 // Bound expression nodes.
 type (
 	// ColRef reads a column by id.
@@ -27,6 +32,12 @@ type (
 	}
 	// Const is a constant.
 	Const struct{ V types.Value }
+	// Param is a bind parameter. Its value is read from Set when the
+	// statement runs, so one plan serves many executions.
+	Param struct {
+		N   int // from 1
+		Set *ParamSet
+	}
 	// Unary is NOT x or -x.
 	Unary struct {
 		Op string
@@ -82,6 +93,7 @@ type (
 
 func (e *ColRef) String() string { return e.Name }
 func (e *Const) String() string  { return e.V.SQLLiteral() }
+func (e *Param) String() string  { return "$" + strconv.Itoa(e.N) }
 func (e *Unary) String() string {
 	if e.Op == "NOT" {
 		return "NOT " + paren(e.X)
@@ -141,7 +153,7 @@ func paren(e Expr) string {
 		if x.Kind != SubIn {
 			return e.String()
 		}
-	case *ColRef, *Const, *Func, *AggCall, *Cast, *Case, *OuterRef:
+	case *ColRef, *Const, *Param, *Func, *AggCall, *Cast, *Case, *OuterRef:
 		return e.String()
 	}
 	return "(" + e.String() + ")"
@@ -221,7 +233,7 @@ func ColumnsUsed(e Expr) map[ColID]bool {
 
 // IsConstant reports whether e reads no columns of the current row and
 // calls no aggregates. A constant expression may still need run time to
-// evaluate (outer references, subqueries); see Foldable.
+// evaluate (parameters, outer references, subqueries); see Foldable.
 func IsConstant(e Expr) bool {
 	constant := true
 	Walk(e, func(x Expr) {
@@ -258,12 +270,12 @@ func AndAll(es []Expr) Expr {
 }
 
 // Foldable reports whether e can be evaluated at plan time: it is constant
-// and reads neither outer references nor subqueries.
+// and reads no parameters, outer references or subqueries.
 func Foldable(e Expr) bool {
 	foldable := true
 	Walk(e, func(x Expr) {
 		switch x.(type) {
-		case *ColRef, *AggCall, *OuterRef, *Subquery:
+		case *ColRef, *AggCall, *Param, *OuterRef, *Subquery:
 			foldable = false
 		}
 	})

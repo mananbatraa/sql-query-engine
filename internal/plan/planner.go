@@ -329,37 +329,33 @@ func (p *Planner) planSelect(s *sql.Select, corr *corrCtx) (*Query, error) {
 
 // sortLimit adds ORDER BY (keys) and LIMIT/OFFSET on top of root.
 func (p *Planner) sortLimit(root Node, keys []SortKey, s *sql.Select) (Node, error) {
+	limit, err := p.rowCountExpr(s.Limit, "LIMIT")
+	if err != nil {
+		return nil, err
+	}
+	offset, err := p.rowCountExpr(s.Offset, "OFFSET")
+	if err != nil {
+		return nil, err
+	}
 	if len(keys) > 0 {
-		srt := &Sort{Input: root, Keys: keys, TopN: -1}
+		srt := &Sort{Input: root, Keys: keys}
 		srt.cols = root.Columns()
 		n := math.Max(root.Est().Rows, 1)
-		srt.est = Estimate{Rows: root.Est().Rows, Cost: root.Est().Cost + n*math.Log2(n+1)*cpuOp}
+		kept := n
+		if limit != nil {
+			// ORDER BY ... LIMIT: keep only offset+limit rows in a heap.
+			srt.Limit, srt.Offset = limit, offset
+			kept = math.Min(n, estCount(limit, n)+estCount(offset, 0))
+		}
+		srt.est = Estimate{Rows: math.Min(root.Est().Rows, kept), Cost: root.Est().Cost + n*math.Log2(kept+2)*cpuOp}
 		root = srt
 	}
-	if s.Limit != nil || s.Offset != nil {
-		lim := &Limit{Input: root, Limit: -1}
-		var err error
-		if s.Limit != nil {
-			if lim.Limit, err = p.constInt(s.Limit, "LIMIT"); err != nil {
-				return nil, err
-			}
-		}
-		if s.Offset != nil {
-			if lim.Offset, err = p.constInt(s.Offset, "OFFSET"); err != nil {
-				return nil, err
-			}
-		}
+	if limit != nil || offset != nil {
+		lim := &Limit{Input: root, Limit: limit, Offset: offset}
 		lim.cols = root.Columns()
-		if srt, ok := root.(*Sort); ok && lim.Limit >= 0 {
-			// ORDER BY ... LIMIT: keep only offset+limit rows in a heap.
-			srt.TopN = lim.Limit + lim.Offset
-			n := math.Max(srt.Input.Est().Rows, 1)
-			srt.est.Cost = srt.Input.Est().Cost + n*math.Log2(float64(srt.TopN)+2)*cpuOp
-			srt.est.Rows = math.Min(srt.est.Rows, float64(srt.TopN))
-		}
-		rows := math.Max(0, root.Est().Rows-float64(lim.Offset))
-		if lim.Limit >= 0 {
-			rows = math.Min(rows, float64(lim.Limit))
+		rows := math.Max(0, root.Est().Rows-estCount(offset, 0))
+		if limit != nil {
+			rows = math.Min(rows, estCount(limit, rows))
 		}
 		lim.est = Estimate{Rows: rows, Cost: root.Est().Cost}
 		root = lim
@@ -383,15 +379,48 @@ func exprLabel(e Expr, names []string, pos int) string {
 	return e.String()
 }
 
-func (p *Planner) constInt(e sql.Expr, what string) (int64, error) {
-	v, err := p.EvalConst(e)
-	if err != nil {
-		return 0, fmt.Errorf("%s: %w", what, err)
+// rowCountExpr binds a LIMIT or OFFSET expression. A constant is checked and
+// folded now; one with parameters or subqueries is evaluated by RowCount when
+// the statement runs.
+func (p *Planner) rowCountExpr(e sql.Expr, what string) (Expr, error) {
+	if e == nil {
+		return nil, nil
 	}
+	b, err := p.BindConst(e)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	if !Foldable(b) {
+		return b, nil
+	}
+	v, err := EvalConstant(b)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	if _, err := RowCount(v, what); err != nil {
+		return nil, err
+	}
+	return &Const{v}, nil
+}
+
+// RowCount checks the value of a LIMIT or OFFSET (what names which).
+func RowCount(v types.Value, what string) (int64, error) {
 	if v.K != types.KindInt || v.I < 0 {
 		return 0, fmt.Errorf("%s must be a non-negative integer", what)
 	}
 	return v.I, nil
+}
+
+// estCount is the planner's guess at a LIMIT or OFFSET: its value if known,
+// unset if there is none, and otherwise 10% of unset (like PostgreSQL).
+func estCount(e Expr, unset float64) float64 {
+	switch e := e.(type) {
+	case nil:
+		return unset
+	case *Const:
+		return float64(e.V.I)
+	}
+	return math.Max(1, unset*0.1)
 }
 
 func containsAgg(e Expr) bool {

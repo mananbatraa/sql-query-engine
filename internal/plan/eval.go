@@ -40,6 +40,14 @@ func Compile(e Expr, layout Layout) (Evaluator, error) {
 	case *Const:
 		v := e.V
 		return func(types.Row) (types.Value, error) { return v, nil }, nil
+	case *Param:
+		set, i := e.Set, e.N-1
+		return func(types.Row) (types.Value, error) {
+			if i >= len(set.Values) {
+				return types.Null, fmt.Errorf("no value bound to parameter $%d", i+1)
+			}
+			return set.Values[i], nil
+		}, nil
 	case *ColRef:
 		i, ok := layout[e.ID]
 		if !ok {

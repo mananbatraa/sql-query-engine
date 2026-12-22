@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/mananbatraa/sql-query-engine/internal/btree"
 	"github.com/mananbatraa/sql-query-engine/internal/storage"
@@ -102,6 +103,7 @@ type Stats struct {
 // Catalog is the in-memory view of the system tree. It is not synchronized;
 // the engine serializes access with the catalog lock.
 type Catalog struct {
+	version uint64
 	tables  map[string]*Table
 	indexes map[string]*Index
 	stats   map[string]*Stats
@@ -148,7 +150,7 @@ func Load(tx *storage.Tx) (*Catalog, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Catalog{tables: map[string]*Table{}, indexes: map[string]*Index{}, stats: map[string]*Stats{}}
+	c := &Catalog{version: versions.Add(1), tables: map[string]*Table{}, indexes: map[string]*Index{}, stats: map[string]*Stats{}}
 	tr := btree.Open(tx, RootPage)
 	for cur := tr.First(); cur.Valid(); cur.Next() {
 		k, v := string(cur.Key()), cur.Value()
@@ -179,6 +181,18 @@ func Load(tx *storage.Tx) (*Catalog, error) {
 	}
 	return c, nil
 }
+
+// versions numbers catalog states across every Catalog in the process, so a
+// catalog reloaded after a rollback never reuses the version of the state it
+// replaced.
+var versions atomic.Uint64
+
+// Version identifies the current contents of the catalog. It changes with
+// every schema or statistics change; a plan is only valid for the version it
+// was built from.
+func (c *Catalog) Version() uint64 { return c.version }
+
+func (c *Catalog) changed() { c.version = versions.Add(1) }
 
 // Table returns a table by name.
 func (c *Catalog) Table(name string) (*Table, error) {
@@ -236,6 +250,7 @@ func del(tx *storage.Tx, key string) error {
 
 // CreateTable allocates the table's tree and records it.
 func (c *Catalog) CreateTable(tx *storage.Tx, t *Table) error {
+	c.changed()
 	if _, ok := c.tables[t.Name]; ok {
 		return fmt.Errorf("table %s %w", t.Name, ErrExists)
 	}
@@ -256,6 +271,7 @@ func (c *Catalog) CreateTable(tx *storage.Tx, t *Table) error {
 
 // DropTable removes a table, its indexes and stats. Pages are not reclaimed.
 func (c *Catalog) DropTable(tx *storage.Tx, name string) error {
+	c.changed()
 	if _, ok := c.tables[name]; !ok {
 		return fmt.Errorf("table %s %w", name, ErrNotFound)
 	}
@@ -278,6 +294,7 @@ func (c *Catalog) DropTable(tx *storage.Tx, name string) error {
 // AddColumn appends a column to a table. missing is the value rows already
 // stored read for it.
 func (c *Catalog) AddColumn(tx *storage.Tx, table string, col Column, missing types.Value) error {
+	c.changed()
 	old, ok := c.tables[table]
 	if !ok {
 		return fmt.Errorf("table %s %w", table, ErrNotFound)
@@ -304,6 +321,7 @@ func (c *Catalog) AddColumn(tx *storage.Tx, table string, col Column, missing ty
 // RenameColumn renames column i of a table. Indexes and stats refer to
 // columns by position, so nothing else changes.
 func (c *Catalog) RenameColumn(tx *storage.Tx, table string, i int, name string) error {
+	c.changed()
 	old, ok := c.tables[table]
 	if !ok {
 		return fmt.Errorf("table %s %w", table, ErrNotFound)
@@ -324,6 +342,7 @@ func (c *Catalog) RenameColumn(tx *storage.Tx, table string, i int, name string)
 // RenameTable renames a table and repoints its indexes and stats. Index
 // names (including generated ones like t_pkey) are kept.
 func (c *Catalog) RenameTable(tx *storage.Tx, from, to string) error {
+	c.changed()
 	old, ok := c.tables[from]
 	if !ok {
 		return fmt.Errorf("table %s %w", from, ErrNotFound)
@@ -364,6 +383,7 @@ func (c *Catalog) RenameTable(tx *storage.Tx, from, to string) error {
 
 // CreateIndex allocates the index tree and records it. The caller fills it.
 func (c *Catalog) CreateIndex(tx *storage.Tx, ix *Index) error {
+	c.changed()
 	if _, ok := c.indexes[ix.Name]; ok {
 		return fmt.Errorf("index %s %w", ix.Name, ErrExists)
 	}
@@ -381,6 +401,7 @@ func (c *Catalog) CreateIndex(tx *storage.Tx, ix *Index) error {
 
 // DropIndex removes an index.
 func (c *Catalog) DropIndex(tx *storage.Tx, name string) error {
+	c.changed()
 	if _, ok := c.indexes[name]; !ok {
 		return fmt.Errorf("index %s %w", name, ErrNotFound)
 	}
@@ -393,6 +414,7 @@ func (c *Catalog) DropIndex(tx *storage.Tx, name string) error {
 
 // SetStats records ANALYZE results.
 func (c *Catalog) SetStats(tx *storage.Tx, table string, st *Stats) error {
+	c.changed()
 	if err := put(tx, "s:"+table, st); err != nil {
 		return err
 	}
