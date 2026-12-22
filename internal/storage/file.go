@@ -4,6 +4,8 @@
 package storage
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"sync"
@@ -32,11 +34,19 @@ func (f OSFile) Size() (int64, error) {
 	return st.Size(), nil
 }
 
-// OpenOSFile opens (creating if needed) a file for read/write.
+// ErrLocked is returned when a database file is already open, here or in
+// another process. Two buffer pools over one file would corrupt it.
+var ErrLocked = errors.New("database is already open")
+
+// OpenOSFile opens (creating if needed) a file for read/write and locks it.
 func OpenOSFile(path string) (OSFile, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return OSFile{}, err
+	}
+	if err := lockFile(f); err != nil {
+		_ = f.Close()
+		return OSFile{}, fmt.Errorf("%s: %w", path, err)
 	}
 	return OSFile{f}, nil
 }
