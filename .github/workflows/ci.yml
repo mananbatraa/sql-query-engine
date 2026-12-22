@@ -20,6 +20,8 @@ jobs:
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - name: Vet
         run: go vet ./...
+      - name: Build without flock (Windows)
+        run: GOOS=windows go build ./...
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v8
         with:

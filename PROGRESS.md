@@ -100,6 +100,24 @@ Built the whole engine from an empty repo, standard library only (Go 1.26):
   (301 records, each run with two pool sizes) + 3 fuzz targets (FuzzParse
   fuzzed 30 s after the parser change). `golangci-lint` v2.16.0: 0 issues.
 
+## Improvement run (Dec 22): parameters, prepared statements, database/sql
+
+- `?` / `$n` parameters: `sql.Param`, `sql.ParsePrepared` (counts them),
+  `plan.Param` reading a `plan.ParamSet` at run time. `LIMIT` / `OFFSET` are now
+  plan expressions evaluated at Open, so they take parameters and subqueries.
+- `engine.Stmt`: one plan per prepared statement, dropped when
+  `catalog.Version()` changes or a table more than doubles/halves
+  (`Session.usable`). INSERT/UPDATE/DELETE were split into a planning step
+  (`insertPlan`, `updatePlan`, `deletePlan`) and a run step. Plans must stay
+  free of execution state: `exec.AttachSubqueries` wires SubPlans per run.
+  Any new catalog mutator has to call `c.changed()`.
+- `Session.QueryArgs`: LRU of 128 prepared statements per session.
+- `sqedriver`: public `database/sql` driver. The old README showed importing
+  `internal/engine`, which other modules cannot do.
+- Database files are `flock`ed, so a file can only be opened once.
+- Tests: `stmt_test.go` (incl. the prepared-vs-literal differential test and
+  plan invalidation), driver tests under `-race`, parser cases.
+
 ## Slot finished
 
 This was the last run of the Dec 19 slot. Ideas if the project is revisited:
@@ -109,5 +127,6 @@ This was the last run of the Dec 19 slot. Ideas if the project is revisited:
 2. A free list so `DROP TABLE` pages get reused; `DROP COLUMN`.
 3. Add subplan costs to the outer estimate; decorrelate scalar aggregates
    into grouped left joins.
-4. A `database/sql` driver and a comparison benchmark against SQLite
-   (separate module to keep the engine dependency-free).
+4. A comparison benchmark against SQLite through `database/sql` (separate
+   module to keep the engine dependency-free).
+5. Index lookups for `IN` lists; streaming results instead of materializing.

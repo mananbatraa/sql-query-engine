@@ -29,6 +29,8 @@ Project o.id  (rows=10 cost=6.27)
 | Storage | 4 KiB slotless pages, B+trees with linked leaves, LRU buffer pool with pin counts |
 | Durability | redo-only WAL of page images with CRC32C framing, fsync on commit, crash recovery that replays committed transactions and ignores torn tails, checkpoints |
 | Transactions | strict two-phase locking on tables (serializable), deadlock detection on the wait-for graph, FIFO lock queues, statement-level atomicity inside transactions |
+| Parameters | `?` and `$1` bind parameters anywhere an expression is allowed (including `LIMIT`), prepared statements that reuse their plan, per-connection statement cache |
+| Go API | [`database/sql` driver](sqedriver/driver.go) with transactions, read-only transactions, context cancellation and typed errors |
 | Tools | `sqe` REPL, sqllogictest-style test files, fuzz tests, Go benchmarks |
 
 ## Architecture
@@ -36,8 +38,10 @@ Project o.id  (rows=10 cost=6.27)
 ```mermaid
 flowchart TD
     CLI["cmd/sqe<br/>REPL and script runner"] --> Engine
+    Driver["sqedriver<br/>database/sql driver"] --> Engine
     subgraph Engine["internal/engine"]
         Session["Session<br/>autocommit or BEGIN...COMMIT"]
+        Stmt["Stmt<br/>prepared statements,<br/>plan reuse"]
         DDL["DDL: tables, indexes, ANALYZE"]
         DML["DML: INSERT / UPDATE / DELETE<br/>constraints, index maintenance"]
     end
@@ -280,6 +284,33 @@ columns by name or position. Duplicates are found by hashing the
 order-preserving key encoding of whole rows, so NULLs match each other and
 `1` matches `1.0`.
 
+## Prepared statements and plan reuse
+
+A statement with `?` or `$n` parameters is parsed once and its physical plan is
+kept. Parameters are plan expressions that read the values bound to the
+current run, so the same plan serves every execution, and they can bound index
+ranges the way outer references of a subquery do.
+`EXPLAIN` shows them by number, as in `IndexScan customers AS c using rowid (id = $1)`.
+
+* **A generic plan loses nothing here.** PostgreSQL has to weigh generic plans
+  against ones built for specific values, because its histograms make
+  selectivity depend on the value. This cost model only uses distinct counts
+  and fixed range fractions, so the plan for `customer_id = $1` is the plan
+  for any customer. The exceptions are `LIMIT $1` (estimated at 10% of the
+  input) and two bounds on the same side of a range (the first is used for the
+  scan, the filter checks the other).
+* **When a plan is thrown away.** Every catalog state has a version number,
+  unique in the process; any DDL or `ANALYZE` by any session changes it, and so
+  does rolling one back. A plan is also rebuilt when a table it reads has more
+  than doubled or halved since. Otherwise a statement prepared at startup
+  against an empty table would scan it sequentially forever.
+* **What is not shared.** A plan holds no execution state: iterators, hash
+  tables and memoized subquery results are built per run, so results cannot
+  leak from one set of values into the next.
+
+Connections keep their 128 most recently used parameterized statements
+prepared, so plain `db.Query(sql, args...)` gets this too.
+
 ## Running it
 
 Requires Go 1.26.
@@ -308,15 +339,39 @@ docker run --rm -it -v "$PWD/data:/data" sqe /data/shop.db
 docker run --rm sqe -f /examples/shop.sql
 ```
 
-As a library:
+From Go, through `database/sql`:
+
+```sh
+go get github.com/mananbatraa/sql-query-engine
+```
 
 ```go
-db, _ := engine.Open("app.db", engine.Options{PoolPages: 4096})
-defer db.Close()
-s := db.NewSession()
-defer s.Close()
-res, err := s.Query(ctx, "SELECT name FROM users WHERE id = 1")
+import (
+	"database/sql"
+
+	"github.com/mananbatraa/sql-query-engine/sqedriver"
+)
+
+db, err := sql.Open("sqe", "app.db?pool_pages=4096&lock_timeout=5s") // or ":memory:"
+
+_, err = db.Exec("INSERT INTO users (name, age) VALUES (?, ?)", name, age)
+rows, err := db.Query("SELECT name FROM users WHERE age > ? LIMIT ?", 40, 10)
+
+tx, err := db.BeginTx(ctx, nil) // serializable
+_, err = tx.Exec("UPDATE accounts SET balance = balance - $1 WHERE id = $2", 10, 1)
+if errors.Is(err, sqedriver.ErrDeadlock) {
+	tx.Rollback() // already undone by the engine: run the transaction again
+}
 ```
+
+After a deadlock the engine has already rolled the transaction back. The
+driver then refuses further statements on that `*sql.Tx` (`ErrTxAborted`), which
+would otherwise run and commit one by one. A connection returned to the pool
+with a stray `BEGIN` is closed, which releases its locks. `[]byte` is stored as
+`TEXT`; `time.Time` is rejected because there is no date type.
+
+A database file can be open once: `flock` keeps a second process (or a second
+`sql.Open`) from corrupting it, on Linux, macOS and the BSDs.
 
 ## Testing
 
@@ -339,6 +394,12 @@ go test ./internal/engine -run '^$' -bench . -benchmem           # benchmarks
   `COUNT(*)` subqueries over NULL-heavy data run as written (decorrelated),
   forced onto the subplan path (`... OR FALSE`), and against a brute-force
   three-valued evaluation in Go; all three must agree.
+* **Prepared vs. literal**: 1,500 random runs of 19 query shapes, each prepared
+  once and re-run with random values of mixed types and NULLs, must match the
+  same SQL with the values written in, while rows change and indexes are
+  dropped in between.
+* **Driver tests**: value round-trips, pool use from many goroutines, deadlock
+  victims, canceled contexts, abandoned `BEGIN`s and reopening files.
 * **Crash tests**: an in-memory file type drops every write that was not
   fsynced. Tests commit work, leave a transaction open, "crash", recover, and
   check that exactly the committed work survived; another truncates the WAL
@@ -388,6 +449,18 @@ one pass over `orders` beats 1,000 descents of the index plus fetches.
 Rows are still decoded into freshly allocated slices (about 3 allocations per
 row), which is where the remaining scan time goes.
 
+Preparing a statement saves parsing and planning, so it helps most where those
+dominate. Measured later on a 4-vCPU Xeon @ 2.30 GHz, medians of 5 runs
+alternating between the two:
+
+| Query | Literal values | Prepared | Allocs/op |
+| --- | ---: | ---: | ---: |
+| `WHERE id = ?` | 14.8 µs | 7.7 µs | 142 → 77 |
+| customers ⋈ orders `WHERE c.id = ?` | 173 µs | 148 µs | 1,274 → 1,088 |
+| Insert, 1,000 rows per transaction, 1 index | 51 µs | 48 µs | 112 → 78 |
+
+Inserts gain little because most of their time goes to B+tree pages.
+
 ## Limits and trade-offs
 
 * A row must fit in one B+tree cell (about 1 KB encoded); there are no
@@ -397,14 +470,17 @@ row), which is where the remaining scan time goes.
 * Locks are per table, so writers to the same table serialize.
 * `ALTER TABLE` has no `DROP COLUMN` or type changes, and an added column
   cannot be a `PRIMARY KEY`.
+* Query results are materialized before the first row is returned.
+* `IN (?, ?)` lists are filters; they do not drive index lookups.
 * No views, outer joins other than `LEFT`, `LATERAL` or
-  correlated derived tables, or prepared statements yet. Subquery costs are
+  correlated derived tables yet. Subquery costs are
   not added to the outer plan's estimates.
 
 ## Layout
 
 ```
 cmd/sqe/            REPL and script runner
+sqedriver/          database/sql driver (the public Go API)
 internal/types/     values, comparison, arithmetic, row and key encodings
 internal/storage/   files, buffer pool, WAL, recovery, page transactions
 internal/btree/     B+tree over pages
@@ -413,7 +489,7 @@ internal/sql/       lexer, AST, parser
 internal/catalog/   schema and statistics in the system tree
 internal/plan/      binder, rewrites, cost model, physical plans, expression compiler
 internal/exec/      Volcano iterators
-internal/engine/    sessions, transactions, DDL, DML
+internal/engine/    sessions, transactions, prepared statements, DDL, DML
 internal/slt/       sqllogictest runner
 testdata/slt/       logic test files
 examples/           demo scripts
