@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/mananbatraa/sql-query-engine/internal/types"
@@ -212,6 +213,9 @@ type Analyze struct {
 type (
 	// Literal is a constant.
 	Literal struct{ Value types.Value }
+	// Param is a bind parameter, numbered from 1. The parser numbers each ?
+	// by its position in the statement; it renders as $n.
+	Param struct{ N int }
 	// ColumnRef is [table.]column.
 	ColumnRef struct{ Table, Column string }
 	// Unary is NOT x or -x.
@@ -298,6 +302,7 @@ func (*Join) tableExpr()         {}
 func (*DerivedTable) tableExpr() {}
 
 func (*Literal) expr()    {}
+func (*Param) expr()      {}
 func (*ColumnRef) expr()  {}
 func (*Unary) expr()      {}
 func (*Binary) expr()     {}
@@ -575,6 +580,7 @@ func (a *Analyze) String() string {
 }
 
 func (e *Literal) String() string { return e.Value.SQLLiteral() }
+func (e *Param) String() string   { return "$" + strconv.Itoa(e.N) }
 
 func (e *ColumnRef) String() string {
 	if e.Table != "" {

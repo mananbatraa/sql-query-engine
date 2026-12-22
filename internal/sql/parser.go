@@ -21,13 +21,34 @@ func Parse(input string) (Statement, error) {
 	return stmts[0], nil
 }
 
+// ParsePrepared parses a single statement and returns how many parameters it
+// takes: the number of ? marks, or the highest n of its $n parameters.
+func ParsePrepared(input string) (Statement, int, error) {
+	toks, err := Lex(input)
+	if err != nil {
+		return nil, 0, err
+	}
+	p := &parser{toks: toks}
+	stmts, err := p.script()
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(stmts) != 1 {
+		return nil, 0, &SyntaxError{0, fmt.Sprintf("expected one statement, got %d", len(stmts))}
+	}
+	return stmts[0], p.params, nil
+}
+
 // ParseAll parses a semicolon-separated script.
 func ParseAll(input string) ([]Statement, error) {
 	toks, err := Lex(input)
 	if err != nil {
 		return nil, err
 	}
-	p := &parser{toks: toks}
+	return (&parser{toks: toks}).script()
+}
+
+func (p *parser) script() ([]Statement, error) {
 	var out []Statement
 	for {
 		for p.acceptOp(";") {
@@ -35,6 +56,7 @@ func ParseAll(input string) ([]Statement, error) {
 		if p.peek().Kind == TokEOF {
 			return out, nil
 		}
+		p.params, p.paramStyle = 0, 0
 		s, err := p.statement()
 		if err != nil {
 			return nil, err
@@ -111,6 +133,40 @@ func SplitStatements(input string) (stmts []string, rest string) {
 type parser struct {
 	toks []Token
 	pos  int
+	// params is the number of parameters of the current statement and
+	// paramStyle how they are written: '?', '$', or 0 before the first one.
+	params     int
+	paramStyle byte
+}
+
+// MaxParams is the highest parameter number a statement may use.
+const MaxParams = 65535
+
+// param consumes a parameter token. ? takes the next free number, so mixing
+// it with explicit $n numbers would be ambiguous and is rejected.
+func (p *parser) param() (Expr, error) {
+	t := p.peek()
+	style := byte('?')
+	if t.Text != "" {
+		style = '$'
+	}
+	if p.paramStyle != 0 && p.paramStyle != style {
+		return nil, p.errorf("cannot mix ? and $n parameters in one statement")
+	}
+	n := p.params + 1
+	if style == '$' {
+		var err error
+		if n, err = strconv.Atoi(t.Text); err != nil || n < 1 {
+			n = MaxParams + 1
+		}
+	}
+	if n > MaxParams {
+		return nil, p.errorf("parameter numbers go from 1 to %d", MaxParams)
+	}
+	p.next()
+	p.paramStyle = style
+	p.params = max(p.params, n)
+	return &Param{n}, nil
 }
 
 func (p *parser) peek() Token { return p.toks[p.pos] }
@@ -1009,6 +1065,8 @@ func (p *parser) primary() (Expr, error) {
 	case TokString:
 		p.next()
 		return &Literal{types.Text(t.Text)}, nil
+	case TokParam:
+		return p.param()
 	case TokOp:
 		if t.Text == "(" {
 			p.next()

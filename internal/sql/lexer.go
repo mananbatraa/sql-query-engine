@@ -18,7 +18,8 @@ const (
 	TokInt
 	TokFloat
 	TokString
-	TokOp // punctuation and operators
+	TokOp    // punctuation and operators
+	TokParam // ? or $n; Text is the digits after $, empty for ?
 )
 
 // Token is a lexical token. For keywords Text is upper-cased; for quoted
@@ -35,6 +36,11 @@ func (t Token) String() string {
 		return "end of input"
 	case TokString:
 		return fmt.Sprintf("'%s'", t.Text)
+	case TokParam:
+		if t.Text == "" {
+			return "parameter ?"
+		}
+		return "parameter $" + t.Text
 	}
 	return fmt.Sprintf("%q", t.Text)
 }
@@ -138,6 +144,16 @@ func Lex(input string) ([]Token, error) {
 				return nil, &SyntaxError{start, fmt.Sprintf("bad number %q", input[start:i+1])}
 			}
 			toks = append(toks, Token{kind, input[start:i], start})
+		case c == '?':
+			toks = append(toks, Token{TokParam, "", i})
+			i++
+		case c == '$' && i+1 < len(input) && isDigit(input[i+1]):
+			start := i
+			i++
+			for i < len(input) && isDigit(input[i]) {
+				i++
+			}
+			toks = append(toks, Token{TokParam, input[start+1 : i], start})
 		default:
 			start := i
 			two := ""
